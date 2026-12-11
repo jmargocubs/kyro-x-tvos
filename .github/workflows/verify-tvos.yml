@@ -1,0 +1,53 @@
+name: Validate public tvOS source
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tvos:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select Xcode and install project generator
+        run: |
+          xcode=$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)
+          test -d "$xcode/Contents/Developer"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          brew install xcodegen
+      - name: Build unsigned app against a changed dependency
+        run: bash scripts/check-tvos-relink.sh
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test matching source bundle tooling
+        run: python scripts/ci/package-release-source.test.py
+      - name: Check source and provenance are present
+        run: |
+          jq -e '.platform == "tvOS" and (.source_revision | test("^[a-f0-9]{40}$"))' SOURCE.json
+          test -f LICENSE
+          test -f scripts/ci/REBUILD-SOURCE.md
+          test -f iosApp/Silo.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+      - name: Assemble rebuild bundle on demand
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python scripts/ci/package-release-source.py dist
+          cd dist
+          sha256sum -- *.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: kyro-tvos-corresponding-source
+          path: dist/
+          if-no-files-found: error

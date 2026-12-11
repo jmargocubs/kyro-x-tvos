@@ -1,0 +1,12 @@
+.DS_Store
+/dist/
+/iosApp/artifacts/
+/iosApp/Signing/Local.xcconfig
+/iosApp/Silo.xcodeproj/*
+!/iosApp/Silo.xcodeproj/project.xcworkspace/
+/iosApp/Silo.xcodeproj/project.xcworkspace/*
+!/iosApp/Silo.xcodeproj/project.xcworkspace/xcshareddata/
+/iosApp/Silo.xcodeproj/project.xcworkspace/xcshareddata/*
+!/iosApp/Silo.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/
+/iosApp/Silo.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/*
+!/iosApp/Silo.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved

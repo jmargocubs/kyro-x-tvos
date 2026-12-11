@@ -1,0 +1,20 @@
+# Reviewed 2026-12-11: storage-key names, test values, CI cache keys and
+# upstream Silo fixtures identical to Silo-Server/silo-apple. Not credentials.
+.github/actions/cache-spm/action.yml:generic-api-key:119
+.github/actions/cache-spm/action.yml:generic-api-key:120
+iosApp/Tests/Fixtures/APIv2/playback_start_opaque_ids.json:generic-api-key:89
+iosApp/Tests/Fixtures/PlaybackV3/subtitle_inventory.json:generic-api-key:73
+iosApp/Tests/Fixtures/PlaybackV3/subtitle_inventory.json:generic-api-key:73
+iosApp/Tests/HostedDiagnosticsAPITests.swift:generic-api-key:817
+iosApp/Tests/HostedDiagnosticsAPITests.swift:generic-api-key:984
+iosApp/Tests/KyroSettingsIntegrationTests.swift:generic-api-key:142
+iosApp/Tests/KyroSettingsIntegrationTests.swift:generic-api-key:164
+iosApp/Tests/KyroSettingsIntegrationTests.swift:generic-api-key:165
+iosApp/iosApp/Kyro/LiveTVNavigation/KyroLiveTVNavigationPreferences.swift:generic-api-key:233
+iosApp/iosApp/Kyro/Shell/KyroGlobalNavigation.swift:generic-api-key:194
+iosApp/iosApp/LiveTV/LiveTVService.swift:generic-api-key:186
+iosApp/iosApp/Pairing/LiveTV/LiveTVPairingSession.swift:generic-api-key:29
+iosApp/iosApp/Shared/Diagnostics/DiagnosticsConsentStore.swift:generic-api-key:58
+iosApp/iosApp/Shared/Diagnostics/DiagnosticsDestination.swift:generic-api-key:22
+iosApp/iosApp/tvOS/LiveTV/TVLiveTVVisibility.swift:generic-api-key:97
+scripts/sync-apiv2-fixtures.sh:generic-api-key:35
