@@ -3,8 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/../iosApp"
 xcodegen generate
-xcodebuild build -project Silo.xcodeproj -scheme SiloTV -configuration Release \
-  -destination 'generic/platform=tvOS' -jobs 2 -onlyUsePackageVersionsFromResolvedFile \
+command=(xcodebuild build -project Silo.xcodeproj -scheme SiloTV -configuration Release)
+if [[ ${KYRO_LOCAL_ENGINE:-0} != 1 ]]; then
+  command+=(-onlyUsePackageVersionsFromResolvedFile)
+fi
+"${command[@]}" -destination 'generic/platform=tvOS' -jobs 2 \
   ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
   SILO_TV_BUNDLE_ID=com.cubbiestream.kyro.tvos.marquee \
   SILO_TOPSHELF_BUNDLE_ID=com.cubbiestream.kyro.tvos.marquee.topshelf \
