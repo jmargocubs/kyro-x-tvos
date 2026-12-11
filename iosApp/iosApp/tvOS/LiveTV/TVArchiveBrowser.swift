@@ -170,10 +170,16 @@ enum TVArchiveHistory {
 
     static func days(channel: LiveTVChannel, guide: [EPGProgram], archive: [XtreamArchiveListing],
                      panelZoneKnown: Bool, now: Date, calendar: Calendar = .current) -> [LiveTVProgrammeTimeline.Day] {
-        let earliest = now.addingTimeInterval(-(channel.archive?.retention ?? 0))
-        let timeline = LiveTVProgrammeTimeline.make(guide: guide, archive: archive, support: channel.archive,
-                                                    panelZoneKnown: panelZoneKnown, now: now, limit: maximumEntries)
-        let history = LiveTVProgrammeTimeline(entries: timeline.entries.filter { $0.phase != .upcoming && $0.end > earliest })
+        let supported = channel.archiveExplicitlyDisabled == true ? nil : (channel.archive
+            ?? (archive.contains { $0.hasArchive == true } ? .xtream(archive: 1, durationDays: nil) : nil))
+        let earliest = supported?.retention.map { now.addingTimeInterval(-$0) }
+        let uncovered = TVReplayRules.uncoveredGuide(guide, behind: archive.map(\.program))
+        let timeline = LiveTVProgrammeTimeline.make(guide: uncovered, archive: archive, support: supported,
+                                                    panelZoneKnown: panelZoneKnown, now: now, limit: maximumEntries,
+                                                    acceptsExplicitListingWithoutRetention: true)
+        let history = LiveTVProgrammeTimeline(entries: timeline.entries.filter { entry in
+            entry.phase != .upcoming && (earliest.map { entry.end > $0 } ?? entry.isPlayable)
+        })
         return history.portraitSections(now: now, calendar: calendar, maximumUpcoming: 0)
     }
 }
@@ -206,7 +212,7 @@ private struct TVArchiveProgramRow: View {
 
     private var availability: String {
         guard entry.isPlayable else { return "Not available" }
-        return entry.phase == .current ? "Start Over" : "Replay"
+        return entry.phase == .current ? "Start from Beginning" : "Replay"
     }
 }
 #endif

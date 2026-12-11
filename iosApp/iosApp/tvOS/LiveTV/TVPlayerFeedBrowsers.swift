@@ -286,6 +286,7 @@ struct TVPlayerAlternateFeeds: View {
                     Text(channel.name).font(.system(size: 26, weight: .bold))
                         .lineLimit(2).minimumScaleFactor(0.85)
                         .fixedSize(horizontal: false, vertical: true)
+                    if service.archive.offersTVCatchUp(for: channel) { TVCatchUpBadge(compact: true) }
                 }
                 if let quality = content?.quality {
                     Text(quality).font(.system(size: 21, weight: .semibold)).opacity(0.9)

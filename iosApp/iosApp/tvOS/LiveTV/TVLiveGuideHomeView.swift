@@ -276,7 +276,9 @@ struct TVLiveGuideHomeView: View {
     }
 
     private func rules(for channel: LiveTVChannel) -> TVReplayRules {
-        TVReplayRules(support: channel.archive, panelZoneKnown: service.archive.panelZone(for: channel) != nil)
+        TVReplayRules(support: service.archive.tvArchiveSupport(for: channel),
+                      panelZoneKnown: service.archive.panelZone(for: channel) != nil,
+                      archived: service.archive.tvArchiveFlags(for: channel))
     }
 
     // MARK: Playback
@@ -549,6 +551,7 @@ struct TVLiveGuideHomeView: View {
                 switch badge {
                 case .live:
                     TVLiveOrReplayBadge(archive: previewChannel?.id == channel.id ? service.playerSession.activeArchive : nil)
+                    if service.archive.offersTVCatchUp(for: channel) { TVCatchUpBadge() }
                 case .catchUp:
                     Label("CATCH-UP", systemImage: "clock.arrow.circlepath").font(.system(size: 20, weight: .heavy))
                 case .past:
@@ -1044,7 +1047,7 @@ struct TVLiveGuideHomeView: View {
             LiveTVChannelLogo(channel: channel, size: CGSize(width: 64, height: 38), placeholderStyle: .clear)
             Text(channel.name).font(.system(size: 23, weight: .semibold)).lineLimit(1)
             Spacer(minLength: 2)
-            if rules(for: channel).isOffered {
+            if service.archive.offersTVCatchUp(for: channel) {
                 TVCatchUpBadge(compact: true)
             }
             if isPlaying { Image(systemName: "chart.bar.fill").font(.system(size: 17)).foregroundStyle(KyroTheme.live) }

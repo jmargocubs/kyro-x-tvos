@@ -129,7 +129,7 @@ struct TVChannelGuideOverlay: View {
                     .foregroundStyle(isSelectedRow ? .white : KyroTheme.textSecondary)
                     .lineLimit(2)
                 Spacer(minLength: 0)
-                if rules(channel).isOffered { TVCatchUpBadge(compact: true) }
+                if service.archive.offersTVCatchUp(for: channel) { TVCatchUpBadge(compact: true) }
             }
             .padding(.horizontal, 16)
             .frame(width: Self.nameWidth - Self.gap, height: Self.rowHeight)

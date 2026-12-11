@@ -87,6 +87,22 @@ enum LiveTVArchiveContinuity {
     }
 }
 
+enum LiveTVArchiveTransport {
+    static func request(entry: LiveTVProgrammeTimeline.Entry, channel: LiveTVChannel,
+                        offset: TimeInterval, now: Date, elapsedOnly: Bool) -> LiveTVArchiveRequest? {
+        guard entry.isPlayable, entry.phase != .upcoming, let streamID = channel.streamID,
+              channel.archiveExplicitlyDisabled != true else { return nil }
+        let current = entry.phase == .current && (!elapsedOnly || entry.end > now)
+        let request = LiveTVArchiveRequest(kind: current ? .startOver : .catchup,
+                                           channelID: channel.id, streamID: streamID, programmeID: entry.id,
+                                           programmeTitle: entry.title, programmeStart: entry.start,
+                                           programmeEnd: entry.end,
+                                           availableThrough: elapsedOnly && current ? now : nil)
+        let position = LiveTVPlaybackPosition.archive(request, enginePosition: nil, now: now)
+        return request.shifted(toProgrammeOffset: position.clampedTarget(offset))
+    }
+}
+
 // MARK: Service orchestration
 
 extension LiveTVService {
@@ -95,13 +111,14 @@ extension LiveTVService {
     @discardableResult
     func playFromArchive(_ entry: LiveTVProgrammeTimeline.Entry, on channel: LiveTVChannel,
                          startingAt offset: TimeInterval = 0) -> Bool {
-        guard entry.isPlayable, entry.phase != .upcoming, let streamID = channel.streamID else { return false }
-        let request = LiveTVArchiveRequest(kind: entry.phase == .current ? .startOver : .catchup,
-                                           channelID: channel.id, streamID: streamID, programmeID: entry.id,
-                                           programmeTitle: entry.title, programmeStart: entry.start,
-                                           programmeEnd: entry.end)
-        let position = LiveTVPlaybackPosition.archive(request, enginePosition: nil, now: .now)
-        return startArchive(request.shifted(toProgrammeOffset: position.clampedTarget(offset)), on: channel)
+        #if os(tvOS)
+        let elapsedOnly = true
+        #else
+        let elapsedOnly = false
+        #endif
+        guard let request = LiveTVArchiveTransport.request(entry: entry, channel: channel, offset: offset,
+                                                           now: .now, elapsedOnly: elapsedOnly) else { return false }
+        return startArchive(request, on: channel)
     }
 
     @discardableResult
@@ -142,7 +159,8 @@ extension LiveTVService {
         // The viewer may have moved on while the engine answered.
         guard !Task.isCancelled, playerSession.activeArchive == request else { return }
         KyroLifecycleJournal.record("livetv", "archive_seek_rerequest", "offset_min=\(Int(clamped / 60))")
-        startArchive(request.shifted(toProgrammeOffset: clamped), on: channel)
+        startArchive(request.shifted(toProgrammeOffset: clamped,
+                                     availableThrough: request.availableThrough == nil ? nil : now), on: channel)
     }
 
     func skipArchive(by delta: TimeInterval) async {

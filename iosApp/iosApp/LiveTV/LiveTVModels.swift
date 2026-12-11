@@ -192,6 +192,8 @@ struct LiveTVChannel: Hashable, Identifiable, Sendable {
     /// The provider's advertised catch-up, set at import. Nil for an M3U channel
     /// restored from cache, which is not playable until the playlist is downloaded again.
     var archive: LiveTVArchiveSupport? = nil
+    /// Set only for an explicit negative catalog flag. An omitted flag can be checked on demand.
+    var archiveExplicitlyDisabled: Bool? = nil
 }
 
 /// The list blocks only when there are no channels to browse; refresh failures become banners
@@ -484,13 +486,15 @@ struct XtreamLiveStreamResponse: Decodable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        streamID = try c.decodeIfPresent(Int.self, forKey: .streamID)
+        streamID = (try? c.decodeIfPresent(XtreamFlexibleInt.self, forKey: .streamID))?.value
         name = try c.decodeIfPresent(String.self, forKey: .name)
         streamIcon = try c.decodeIfPresent(String.self, forKey: .streamIcon)
-        categoryID = try c.decodeIfPresent(String.self, forKey: .categoryID)
-        epgChannelID = try c.decodeIfPresent(String.self, forKey: .epgChannelID)
+        categoryID = (try? c.decodeIfPresent(String.self, forKey: .categoryID))
+            ?? (try? c.decodeIfPresent(Int.self, forKey: .categoryID)).map(String.init)
+        epgChannelID = (try? c.decodeIfPresent(String.self, forKey: .epgChannelID))
+            ?? (try? c.decodeIfPresent(Int.self, forKey: .epgChannelID)).map(String.init)
         containerExtension = try c.decodeIfPresent(String.self, forKey: .containerExtension)
-        tvArchive = (try? c.decodeIfPresent(XtreamFlexibleInt.self, forKey: .tvArchive))?.value
+        tvArchive = (try? c.decodeIfPresent(XtreamArchiveFlag.self, forKey: .tvArchive))?.value.map { $0 ? 1 : 0 }
         tvArchiveDuration = (try? c.decodeIfPresent(XtreamFlexibleInt.self, forKey: .tvArchiveDuration))?.value
     }
 

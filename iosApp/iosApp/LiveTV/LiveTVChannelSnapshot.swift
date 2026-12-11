@@ -12,6 +12,7 @@ struct LiveTVChannelSnapshot: Codable, Equatable, Sendable {
         /// credential, and with the account from the Keychain they make a cached channel playable.
         var streamID: Int? = nil
         var archiveDays: Int? = nil
+        var archiveAdvertised: Bool? = nil
     }
     let version: Int
     let providerID: UUID
@@ -25,7 +26,9 @@ struct LiveTVChannelSnapshot: Codable, Equatable, Sendable {
         self.savedAt = savedAt
         self.channels = Self.safeEntries(providerID: providerID, entries: channels.map {
             Entry(id: $0.id, guideID: $0.guideID, name: $0.name, category: $0.category, streamID: $0.streamID,
-                  archiveDays: $0.archive?.source == .xtream ? $0.archive?.days : nil)
+                  archiveDays: $0.archive?.source == .xtream ? $0.archive?.days : nil,
+                  archiveAdvertised: $0.archiveExplicitlyDisabled == true ? false
+                      : ($0.archive?.source == .xtream ? true : nil))
         }, secrets: secrets)
     }
 
@@ -66,7 +69,9 @@ struct LiveTVChannelSnapshot: Codable, Equatable, Sendable {
             LiveTVChannel(id: entry.id, guideID: entry.guideID, name: entry.name,
                           streamURL: entry.streamID.flatMap(address) ?? blank, logoURL: nil, category: entry.category,
                           streamID: entry.streamID,
-                          archive: entry.archiveDays.flatMap { .xtream(archive: 1, durationDays: $0) })
+                          archive: .xtream(archive: entry.archiveAdvertised.map { $0 ? 1 : 0 }
+                                           ?? (entry.archiveDays == nil ? nil : 1), durationDays: entry.archiveDays),
+                          archiveExplicitlyDisabled: entry.archiveAdvertised == false ? true : nil)
         }
     }
 }

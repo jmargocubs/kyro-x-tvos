@@ -15,7 +15,7 @@ struct XtreamArchiveListing: Equatable, Sendable {
 enum XtreamArchiveListings {
     /// Bounded: at most `limit` entries, nearest to `now` first kept, returned in airing order.
     static func parse(_ data: Data, guideID: String, now: Date, limit: Int = 400,
-                      limits: EPGLimits = EPGLimits()) throws -> [XtreamArchiveListing] {
+                      limits: EPGLimits = EPGLimits(), panelZone: TimeZone? = nil) throws -> [XtreamArchiveListing] {
         let root: Any
         do { root = try JSONSerialization.jsonObject(with: data) } catch { throw EPGError.malformedFeed }
         if let list = root as? [Any], list.isEmpty { return [] }
@@ -24,17 +24,29 @@ enum XtreamArchiveListings {
         var result: [XtreamArchiveListing] = []
         result.reserveCapacity(min(entries.count, limit))
         for entry in entries {
+            func wallTime(_ value: Any?) -> Double? {
+                guard let panelZone, let text = value as? String else { return nil }
+                return LiveTVPanelClock.parsePanelLocal(text, zone: panelZone)?.timeIntervalSince1970
+            }
+            let epochStart = number(entry["start_timestamp"])
             guard let title = XtreamEPG.text(entry["title"], limit: limits.maximumTextLength),
-                  let start = number(entry["start_timestamp"]),
-                  let end = number(entry["stop_timestamp"] ?? entry["end_timestamp"]),
-                  start < end else { continue }
+                  let start = epochStart ?? wallTime(entry["start"]),
+                  let end = number(entry["stop_timestamp"] ?? entry["end_timestamp"]) ?? wallTime(entry["end"] ?? entry["stop"]),
+                  start >= 0, start < end, end < 253_402_300_800 else { continue }
             let startDate = Date(timeIntervalSince1970: start)
             let program = EPGProgram(channelID: guideID, start: startDate,
                                      end: Date(timeIntervalSince1970: end), title: title,
                                      summary: XtreamEPG.text(entry["description"], limit: limits.maximumTextLength))
-            let flag = number(entry["has_archive"]).map { $0 != 0 }
-            let offset = (entry["start"] as? String).flatMap(LiveTVPanelClock.parsePanelLocal).map {
-                Int((($0.timeIntervalSince1970 - start) / 900).rounded() * 900)
+            let flag: Bool?
+            if let text = entry["has_archive"] as? String {
+                flag = XtreamArchiveFlag.text(text)
+            } else {
+                flag = number(entry["has_archive"]).flatMap { $0 == 0 ? false : ($0 == 1 ? true : nil) }
+            }
+            let offset: Int? = (entry["start"] as? String).flatMap { LiveTVPanelClock.parsePanelLocal($0) }.flatMap {
+                guard let epochStart else { return nil }
+                let rounded = (($0.timeIntervalSince1970 - epochStart) / 900).rounded() * 900
+                return (-12.0 * 3_600...14.0 * 3_600).contains(rounded) ? Int(exactly: rounded) : nil
             }
             result.append(XtreamArchiveListing(program: program, hasArchive: flag, observedOffsetSeconds: offset))
         }
@@ -68,8 +80,8 @@ enum XtreamArchiveListings {
 
     private static func number(_ value: Any?) -> Double? {
         switch value {
-        case let number as NSNumber: return number.doubleValue
-        case let string as String: return Double(string.trimmingCharacters(in: .whitespaces))
+        case let number as NSNumber: return number.doubleValue.isFinite ? number.doubleValue : nil
+        case let string as String: return Double(string.trimmingCharacters(in: .whitespaces)).flatMap { $0.isFinite ? $0 : nil }
         default: return nil
         }
     }
@@ -121,7 +133,8 @@ struct LiveTVProgrammeTimeline: Equatable, Sendable {
     /// because they carry `has_archive`). Overlapping or zero-length listings are dropped rather
     /// than shown out of order.
     static func make(guide: [EPGProgram], archive: [XtreamArchiveListing], support: LiveTVArchiveSupport?,
-                     panelZoneKnown: Bool, now: Date, limit: Int = maximumEntries) -> Self {
+                     panelZoneKnown: Bool, now: Date, limit: Int = maximumEntries,
+                     acceptsExplicitListingWithoutRetention: Bool = false) -> Self {
         var byStart: [Int64: (program: EPGProgram, hasArchive: Bool?)] = [:]
         for program in guide where program.end > program.start {
             byStart[Self.key(program.start)] = (program, nil)
@@ -146,7 +159,8 @@ struct LiveTVProgrammeTimeline: Equatable, Sendable {
             let phase: Phase = program.end <= now ? .past : (program.start <= now ? .current : .upcoming)
             let availability: LiveTVCatchupAvailability = phase == .upcoming ? .notStarted
                 : .evaluate(start: program.start, end: program.end, now: now, support: support,
-                            panelZoneKnown: panelZoneKnown, hasArchive: item.hasArchive)
+                            panelZoneKnown: panelZoneKnown, hasArchive: item.hasArchive,
+                            acceptsExplicitListingWithoutRetention: acceptsExplicitListingWithoutRetention)
             entries.append(Entry(id: program.id, title: program.title, subtitle: program.subtitle,
                                  summary: program.summary, start: program.start, end: program.end,
                                  phase: phase, availability: availability))

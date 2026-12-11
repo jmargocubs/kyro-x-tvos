@@ -23,6 +23,9 @@ final class LiveTVArchiveCenter {
     private(set) var listingOffsets: [UUID: Int] = [:]
     #if os(tvOS)
     private var observedListingClocks: [UUID: ListingClock] = [:]
+    private var advertisedListingExpiry: [String: Date] = [:]
+    private var tvProgrammeFlags: [String: [Int64: Bool]] = [:]
+    @ObservationIgnored private var clockRetryAfter: [UUID: Date] = [:]
     private struct ListingClock {
         let offset: Int
         let checkedAt: Date
@@ -72,10 +75,37 @@ final class LiveTVArchiveCenter {
         return nil
     }
 
+    #if os(tvOS)
+    func canCheckTVListings(for channel: LiveTVChannel) -> Bool {
+        TVReplayRules.canCheck(channel)
+    }
+
+    /// A badge marks provider-advertised capability, not a promise for every programme. Clock
+    /// and programme eligibility are checked independently when the viewer opens controls.
+    func offersTVCatchUp(for channel: LiveTVChannel) -> Bool {
+        TVReplayRules.advertises(channel, confirmedListing: (advertisedListingExpiry[channel.id] ?? .distantPast) > now())
+    }
+
+    func tvArchiveSupport(for channel: LiveTVChannel) -> LiveTVArchiveSupport? {
+        guard offersTVCatchUp(for: channel) else { return nil }
+        return channel.archive ?? .xtream(archive: 1, durationDays: nil)
+    }
+
+    func tvArchiveFlags(for channel: LiveTVChannel) -> [Int64: Bool] {
+        guard let result = listingCache[channel.id], now().timeIntervalSince(result.fetchedAt) < Self.listingFreshness
+        else { return [:] }
+        return tvProgrammeFlags[channel.id] ?? [:]
+    }
+    #endif
+
     // MARK: Listings
 
     func listings(for channel: LiveTVChannel, support: LiveTVArchiveSupport?) async -> ListingResult? {
-        guard let support, support.source == .xtream, channel.streamID != nil else { return nil }
+        #if os(tvOS)
+        guard canCheckTVListings(for: channel) else { return nil }
+        #else
+        guard support?.source == .xtream, channel.streamID != nil else { return nil }
+        #endif
         if let cached = listingCache[channel.id] {
             let age = now().timeIntervalSince(cached.fetchedAt)
             if age < (cached.failed ? Self.failedListingFreshness : Self.listingFreshness) { return cached }
@@ -83,12 +113,26 @@ final class LiveTVArchiveCenter {
         if let flight = listingFlights[channel.id] { return await flight.value }
         let guideID = channel.guideID ?? channel.streamID.map(String.init) ?? channel.id
         let clock = now
+        #if os(tvOS)
+        if panelZone(for: channel) == nil, let id = providerID(of: channel),
+           (clockRetryAfter[id] ?? .distantPast) <= now() {
+            clockRetryAfter[id] = now().addingTimeInterval(Self.listingFreshness)
+            await service?.refreshTVArchiveClock(providerID: id)
+            if let cached = listingCache[channel.id], now().timeIntervalSince(cached.fetchedAt) < Self.listingFreshness {
+                return cached
+            }
+            if let flight = listingFlights[channel.id] { return await flight.value }
+        }
+        let knownZone = panelZone(for: channel)
+        #else
+        let knownZone: TimeZone? = nil
+        #endif
         let flight = Task { @MainActor [weak service] () -> ListingResult in
             do {
                 guard let service else { throw CancellationError() }
                 let data = try await service.fetchArchiveListingData(for: channel)
                 let listings = try await Task.detached(priority: .utility) {
-                    try XtreamArchiveListings.parse(data, guideID: guideID, now: clock())
+                    try XtreamArchiveListings.parse(data, guideID: guideID, now: clock(), panelZone: knownZone)
                 }.value
                 return ListingResult(listings: listings, fetchedAt: clock(), failed: false)
             } catch {
@@ -104,9 +148,16 @@ final class LiveTVArchiveCenter {
             listingOffsets[providerID] = offset
         }
         #if os(tvOS)
-        if !result.failed, let id = providerID(of: channel) {
-            observedListingClocks[id] = XtreamArchiveListings.currentPanelOffset(result.listings, now: result.fetchedAt)
-                .map { ListingClock(offset: $0, checkedAt: result.fetchedAt) }
+        if !result.failed {
+            tvProgrammeFlags[channel.id] = Dictionary(result.listings.compactMap { listing in
+                listing.hasArchive.map { (TVReplayRules.key(listing.program.start), $0) }
+            }, uniquingKeysWith: { $0 && $1 })
+            advertisedListingExpiry[channel.id] = result.listings.contains { $0.hasArchive == true }
+                ? result.fetchedAt.addingTimeInterval(Self.listingFreshness) : nil
+            if let id = providerID(of: channel),
+               let offset = XtreamArchiveListings.currentPanelOffset(result.listings, now: result.fetchedAt) {
+                observedListingClocks[id] = ListingClock(offset: offset, checkedAt: result.fetchedAt)
+            }
         }
         #endif
         // Build 166: counts and hours only, so a device run shows how the panel flags its archive
@@ -115,7 +166,7 @@ final class LiveTVArchiveCenter {
                                                    zone: panelZone(for: channel), now: now())
         if !result.failed, let providerID = providerID(of: channel) { listingStats[providerID] = stats }
         KyroLifecycleJournal.record("livetv", "archive_listings",
-                                    "ok=\(!result.failed) days=\(support.days.map(String.init) ?? "none") \(stats.journalDetail)")
+                                    "ok=\(!result.failed) days=\(support?.days.map(String.init) ?? "none") \(stats.journalDetail)")
         if stats.offsetsAgree == false {
             KyroLifecycleJournal.record("livetv", "archive_zone_mismatch",
                                         "listing=\(stats.listingOffsetSeconds ?? 0) clock=\(stats.clockOffsetSeconds ?? 0)")
@@ -217,6 +268,13 @@ final class LiveTVArchiveCenter {
 
     private func remember(listings: ListingResult, for channelID: String) {
         if listingCache.updateValue(listings, forKey: channelID) == nil { listingOrder.append(channelID) }
-        if listingOrder.count > 8 { listingCache.removeValue(forKey: listingOrder.removeFirst()) }
+        if listingOrder.count > 8 {
+            let evicted = listingOrder.removeFirst()
+            listingCache.removeValue(forKey: evicted)
+            #if os(tvOS)
+            advertisedListingExpiry[evicted] = nil
+            tvProgrammeFlags[evicted] = nil
+            #endif
+        }
     }
 }

@@ -156,6 +156,7 @@ struct TVLiveTVChannelFace: View {
 private struct TVLiveTVLandingHero: View {
     let channel: LiveTVChannel
     let program: LiveTVProgramPair
+    let hasCatchUp: Bool
 
     var body: some View {
         HStack(alignment: .center, spacing: 60) {
@@ -166,6 +167,7 @@ private struct TVLiveTVLandingHero: View {
                         Text("Live").fontWeight(.bold)
                     }
                     Text(channel.name).foregroundStyle(KyroTheme.textSecondary)
+                    if hasCatchUp { TVCatchUpBadge() }
                 }
                 .font(.system(size: 25, weight: .medium))
                 Text(program.current?.title ?? channel.name)
@@ -220,7 +222,8 @@ struct TVLiveTVLandingView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let subject {
-                TVLiveTVLandingHero(channel: subject, program: service.programPair(for: subject))
+                TVLiveTVLandingHero(channel: subject, program: service.programPair(for: subject),
+                                    hasCatchUp: service.archive.offersTVCatchUp(for: subject))
             }
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 34) {

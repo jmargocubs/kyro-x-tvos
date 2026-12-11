@@ -1,4 +1,4 @@
-#if os(tvOS)
+#if os(tvOS) || KYRO_STANDALONE_TESTS
 import Foundation
 
 /// Where the viewer is in the channel overlay: one channel row and one moment in time, which may
@@ -122,7 +122,7 @@ enum TVLivePlayerAction: String, CaseIterable, Identifiable {
         case .skipBack: "Rewind 10 Seconds"
         case .skipForward: "Forward 30 Seconds"
         case .returnToLive: "Return to Live"
-        case .startOver: "Start Over"
+        case .startOver: "Start from Beginning"
         case .earlier: "Earlier Programs"
         case .guide: "Guide"
         case .channelBrowser: "Channels"
@@ -216,10 +216,21 @@ struct TVReplayRules: Equatable {
     /// The panel's `has_archive` per programme start, once its listings are loaded.
     var archived: [Int64: Bool] = [:]
 
+    static func canCheck(_ channel: LiveTVChannel) -> Bool {
+        channel.streamID != nil && channel.archiveExplicitlyDisabled != true
+            && (channel.archive?.isPlaybackImplemented ?? true)
+    }
+
+    static func advertises(_ channel: LiveTVChannel, confirmedListing: Bool) -> Bool {
+        canCheck(channel) && (channel.archive?.isPlaybackImplemented == true || confirmedListing)
+    }
+
     /// Catch-up the viewer can actually use. An M3U playlist that only describes catch-up, a panel
     /// without a known clock, or a channel without a stated window offers nothing.
-    var canCheckListings: Bool { support?.isPlaybackImplemented == true && support?.retention != nil }
-    var isOffered: Bool { canCheckListings && panelZoneKnown }
+    var isOffered: Bool {
+        support?.isPlaybackImplemented == true && panelZoneKnown
+            && (support?.retention != nil || archived.values.contains(true))
+    }
 
     func currentProgramme(panel: [EPGProgram], guide: [EPGProgram], now: Date) -> EPGProgram? {
         guard isOffered, let current = (panel + guide).first(where: { $0.start <= now && now < $0.end }),
@@ -228,13 +239,15 @@ struct TVReplayRules: Equatable {
     }
 
     func earliest(now: Date) -> Date? {
-        guard isOffered, let retention = support?.retention else { return nil }
-        return now.addingTimeInterval(-retention)
+        guard isOffered else { return nil }
+        if let retention = support?.retention { return now.addingTimeInterval(-retention) }
+        return archived.lazy.filter { $0.value }.map { Date(timeIntervalSince1970: Double($0.key)) }.min()
     }
 
     func availability(_ program: EPGProgram, now: Date) -> LiveTVCatchupAvailability {
         .evaluate(start: program.start, end: program.end, now: now, support: support,
-                  panelZoneKnown: panelZoneKnown, hasArchive: archived[Self.key(program.start)])
+                  panelZoneKnown: panelZoneKnown, hasArchive: archived[Self.key(program.start)],
+                  acceptsExplicitListingWithoutRetention: true)
     }
 
     func entry(for program: EPGProgram, now: Date) -> LiveTVProgrammeTimeline.Entry {
@@ -246,5 +259,15 @@ struct TVReplayRules: Equatable {
     }
 
     static func key(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970.rounded()) }
+
+    /// The provider's listing wins over an overlapping guide-only record, including when their
+    /// start times disagree. Both inputs are ordered by start; walk them without a nested scan.
+    static func uncoveredGuide(_ guide: [EPGProgram], behind panel: [EPGProgram]) -> [EPGProgram] {
+        var index = 0
+        return guide.filter { programme in
+            while index < panel.count, panel[index].end <= programme.start { index += 1 }
+            return index == panel.count || programme.end <= panel[index].start
+        }
+    }
 }
 #endif

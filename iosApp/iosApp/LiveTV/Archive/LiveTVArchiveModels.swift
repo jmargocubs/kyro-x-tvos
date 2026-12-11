@@ -78,12 +78,37 @@ struct XtreamFlexibleInt: Decodable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         if let number = try? container.decode(Int.self) { value = number }
-        else if let number = try? container.decode(Double.self), number.isFinite { value = Int(number) }
+        else if let number = try? container.decode(Double.self) { value = Int(exactly: number) }
         else if let bool = try? container.decode(Bool.self) { value = bool ? 1 : 0 }
         else if let string = try? container.decode(String.self) {
             let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-            value = Int(trimmed) ?? Double(trimmed).flatMap { $0.isFinite ? Int($0) : nil }
+            value = Int(trimmed) ?? Double(trimmed).flatMap { Int(exactly: $0) }
         } else { value = nil }
+    }
+}
+
+/// Archive flags, unlike stream IDs or timestamps, also accept textual booleans.
+struct XtreamArchiveFlag: Decodable {
+    let value: Bool?
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let integer = try? XtreamFlexibleInt(from: decoder).value, [0, 1].contains(integer) {
+            value = integer == 1
+        } else if let text = try? container.decode(String.self) {
+            value = Self.text(text)
+        } else {
+            value = nil
+        }
+    }
+
+    static func text(_ value: String) -> Bool? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch trimmed {
+        case "true", "yes", "1", "1.0": return true
+        case "false", "no", "0", "0.0": return false
+        default: return nil
+        }
     }
 }
 
@@ -122,7 +147,7 @@ struct LiveTVPanelClock: Codable, Equatable, Sendable {
             let panelNow = Date(timeIntervalSince1970: TimeInterval(stamp))
             deviceSkewSeconds = Int(panelNow.timeIntervalSince(received).rounded())
             observedAt = panelNow
-            if let local = serverInfo?.timeNow.flatMap(Self.parsePanelLocal) {
+            if let local = serverInfo?.timeNow.flatMap({ Self.parsePanelLocal($0) }) {
                 let raw = local.timeIntervalSince1970 - TimeInterval(stamp)
                 let quarter = (raw / 900).rounded() * 900
                 // Real UTC offsets lie within -12 h ... +14 h.
@@ -164,7 +189,7 @@ struct LiveTVPanelClock: Codable, Equatable, Sendable {
 
     /// `2026-12-02 13:44:00` as the panel writes `time_now`, read as if it were UTC so the
     /// difference from `timestamp_now` is the offset.
-    static func parsePanelLocal(_ text: String) -> Date? {
+    static func parsePanelLocal(_ text: String, zone: TimeZone = TimeZone(secondsFromGMT: 0)!) -> Date? {
         let digits = text.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
         guard digits.count >= 5 else { return nil }
         var components = DateComponents()
@@ -172,7 +197,7 @@ struct LiveTVPanelClock: Codable, Equatable, Sendable {
         components.hour = digits[3]; components.minute = digits[4]
         components.second = digits.count > 5 ? digits[5] : 0
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        calendar.timeZone = zone
         guard let date = calendar.date(from: components),
               calendar.component(.month, from: date) == digits[1] else { return nil }
         return date
@@ -191,6 +216,7 @@ enum LiveTVCatchupAvailability: Equatable, Sendable {
     case providerTimeUnknown
     case notSupportedForSource
     case providerSaysUnavailable
+    case providerListingRequired
 
     var isPlayable: Bool { self == .playable }
 
@@ -202,6 +228,7 @@ enum LiveTVCatchupAvailability: Equatable, Sendable {
         case .providerTimeUnknown: "Provider time zone unknown"
         case .notSupportedForSource: "Catch-up for this playlist type isn't supported yet"
         case .providerSaysUnavailable: "Not in the provider's archive"
+        case .providerListingRequired: "The provider hasn’t confirmed a recording for this program."
         }
     }
 
@@ -212,12 +239,17 @@ enum LiveTVCatchupAvailability: Equatable, Sendable {
     static func evaluate(start: Date, end: Date, now: Date, support: LiveTVArchiveSupport?,
                          panelZoneKnown: Bool, hasArchive: Bool? = nil,
                          retentionMargin: TimeInterval = 15 * 60,
-                         minimumElapsed: TimeInterval = 60) -> Self {
+                         minimumElapsed: TimeInterval = 60,
+                         acceptsExplicitListingWithoutRetention: Bool = false) -> Self {
         guard now.timeIntervalSince(start) >= minimumElapsed, end > start else { return .notStarted }
         guard let support else { return .noArchive }
         guard support.isPlaybackImplemented else { return .notSupportedForSource }
         if hasArchive == false { return .providerSaysUnavailable }
-        guard let retention = support.retention else { return .outsideRetention }
+        guard let retention = support.retention else {
+            guard acceptsExplicitListingWithoutRetention else { return .outsideRetention }
+            guard hasArchive == true else { return .providerListingRequired }
+            return panelZoneKnown ? .playable : .providerTimeUnknown
+        }
         guard start >= now.addingTimeInterval(-(retention - retentionMargin)) else { return .outsideRetention }
         guard panelZoneKnown else { return .providerTimeUnknown }
         return .playable
@@ -245,9 +277,11 @@ struct LiveTVArchiveRequest: Equatable, Hashable, Sendable {
     /// Seconds after the programme start where this request begins. Xtream addresses archives to
     /// the minute, so this is always a whole number of minutes.
     let startOffset: TimeInterval
+    /// tvOS requests only completed minutes when entering an in-progress programme.
+    let availableThrough: Date?
 
     init(kind: Kind, channelID: String, streamID: Int, programmeID: String, programmeTitle: String,
-         programmeStart: Date, programmeEnd: Date, startOffset: TimeInterval = 0) {
+         programmeStart: Date, programmeEnd: Date, startOffset: TimeInterval = 0, availableThrough: Date? = nil) {
         self.kind = kind
         self.channelID = channelID
         self.streamID = streamID
@@ -255,7 +289,17 @@ struct LiveTVArchiveRequest: Equatable, Hashable, Sendable {
         self.programmeTitle = programmeTitle
         self.programmeStart = programmeStart
         self.programmeEnd = programmeEnd
-        self.startOffset = max(0, (startOffset / 60).rounded(.down) * 60)
+        let requested = max(0, (startOffset / 60).rounded(.down) * 60)
+        if let availableThrough, availableThrough < programmeEnd {
+            let programmeMinute = (programmeStart.timeIntervalSince1970 / 60).rounded(.down) * 60
+            let elapsed = availableThrough.timeIntervalSince1970 - programmeMinute
+            // Keep at least one complete minute after the requested start. The provider
+            // can't address a fractional minute and must not be asked for unaired video.
+            self.startOffset = min(requested, max(0, (elapsed / 60).rounded(.down) * 60 - 60))
+        } else {
+            self.startOffset = requested
+        }
+        self.availableThrough = availableThrough
     }
 
     /// The wall-clock instant the request starts at: the programme start, floored to the minute
@@ -268,15 +312,18 @@ struct LiveTVArchiveRequest: Equatable, Hashable, Sendable {
     /// Whole minutes requested: through the programme's end, rounded up. Start Over asks for the
     /// whole programme as well; the archive simply ends at the live edge until the programme does.
     var durationMinutes: Int {
-        max(1, Int((programmeEnd.timeIntervalSince(requestStart) / 60).rounded(.up)))
+        if let availableThrough, availableThrough < programmeEnd {
+            return max(1, Int((availableThrough.timeIntervalSince(requestStart) / 60).rounded(.down)))
+        }
+        return max(1, Int((programmeEnd.timeIntervalSince(requestStart) / 60).rounded(.up)))
     }
 
     /// The same programme from another point, for a seek outside what the engine holds.
-    func shifted(toProgrammeOffset offset: TimeInterval) -> Self {
+    func shifted(toProgrammeOffset offset: TimeInterval, availableThrough: Date? = nil) -> Self {
         let limit = max(0, programmeEnd.timeIntervalSince(programmeStart) - 60)
         return Self(kind: kind, channelID: channelID, streamID: streamID, programmeID: programmeID,
                     programmeTitle: programmeTitle, programmeStart: programmeStart, programmeEnd: programmeEnd,
-                    startOffset: min(max(0, offset), limit))
+                    startOffset: min(max(0, offset), limit), availableThrough: availableThrough ?? self.availableThrough)
     }
 
     /// Engine position (seconds since the request started) to programme position.

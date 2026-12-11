@@ -221,12 +221,6 @@ struct TVCatchUpBadge: View {
     }
 }
 
-extension LiveTVArchiveCenter {
-    func offersTVCatchUp(for channel: LiveTVChannel) -> Bool {
-        channel.streamID != nil
-            && TVReplayRules(support: channel.archive, panelZoneKnown: panelZone(for: channel) != nil).isOffered
-    }
-}
 
 private struct TVReplaySeekLine: View {
     let value: Double

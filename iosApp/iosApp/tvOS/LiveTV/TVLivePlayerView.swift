@@ -94,7 +94,7 @@ struct TVLivePlayerView: View {
             service.playPresentedChannel(channel)
         }
         .task(id: channel.id) {
-            if replayRules(for: channel).canCheckListings { loadReplays(for: channel) }
+            if service.archive.canCheckTVListings(for: channel) { loadReplays(for: channel) }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { pendingSeek = nil }
@@ -136,6 +136,13 @@ struct TVLivePlayerView: View {
             keepValidAction()
             // A replay that ended, or Return to Live, says so.
             if archive == nil, layer != .guide, session.state != .stopped { show(.banner) }
+        }
+        .onChange(of: service.channelCatalogRevision) { _, _ in
+            // A cached row may predate archive flags. Adopt the refreshed credentials-free
+            // capability fields without reopening playback or resetting remote focus.
+            guard let latest = service.sportsResolve(channel), latest != channel else { return }
+            channel = latest
+            if service.archive.canCheckTVListings(for: latest) { loadReplays(for: latest) }
         }
         // The cover stays up across a retune made elsewhere, such as the Sports Hub.
         .onChange(of: service.presentation.activeChannel?.id) { _, _ in
@@ -240,6 +247,9 @@ struct TVLivePlayerView: View {
             case .left where isReplay: skip(-TVLivePlayerAction.skipBackSeconds)
             case .right where isReplay: skip(TVLivePlayerAction.skipForwardSeconds)
             case .left where startOverProgram != nil: rewindFromLive()
+            case .left where service.archive.offersTVCatchUp(for: channel):
+                action = actions.first { $0 == .pause || $0 == .resume } ?? actions.first ?? .guide
+                show(.controls)
             default: openGuide()
             }
         case .controls:
@@ -265,7 +275,7 @@ struct TVLivePlayerView: View {
     private func select() {
         switch layer {
         case .none, .banner:
-            if replayRules(for: channel).canCheckListings { loadReplays(for: channel) }
+            if service.archive.canCheckTVListings(for: channel) { loadReplays(for: channel) }
             action = actions.first { $0 == .pause || $0 == .resume || $0 == .retry } ?? actions.first ?? .guide
             show(.controls)
         case .controls:
@@ -348,18 +358,42 @@ struct TVLivePlayerView: View {
     // MARK: Catch-up
 
     private func replayRules(for channel: LiveTVChannel) -> TVReplayRules {
-        TVReplayRules(support: channel.streamID == nil ? nil : channel.archive,
+        TVReplayRules(support: service.archive.tvArchiveSupport(for: channel),
                       panelZoneKnown: service.archive.panelZone(for: channel) != nil,
-                      archived: replays.flags[channel.id] ?? [:])
+                      archived: service.archive.tvArchiveFlags(for: channel))
     }
 
     /// The program on now, when its channel can play it from the start.
     private var startOverProgram: EPGProgram? {
         let now = Date.now
-        guard !isReplay, replayRules(for: channel).isOffered else { return nil }
-        return replayRules(for: channel).currentProgramme(
-            panel: replays.programs[channel.id] ?? [],
-            guide: service.guidePrograms(for: channel, overlapping: DateInterval(start: now, duration: 1)), now: now)
+        let rules = replayRules(for: channel)
+        guard !isReplay, rules.isOffered else { return nil }
+        return rules.currentProgramme(panel: replays.programs[channel.id] ?? [], guide: currentTVGuide(at: now), now: now)
+    }
+
+    private func currentTVGuide(at now: Date) -> [EPGProgram] {
+        // Do not let a stale full guide hide the short panel guide that the banner already uses.
+        service.programPair(for: channel, at: now).current.map {
+            [EPGProgram(channelID: $0.channelID, start: $0.startsAt, end: $0.endsAt,
+                        title: $0.title, summary: $0.summary)]
+        } ?? []
+    }
+
+    private var catchUpNotice: String? {
+        guard layer == .controls, !isReplay, startOverProgram == nil else { return nil }
+        if replays.loading.contains(channel.id) { return "Checking provider catch-up…" }
+        guard service.archive.canCheckTVListings(for: channel) else {
+            return channel.archive?.source == .m3u ? "Catch-up for this playlist isn’t supported." : nil
+        }
+        if replays.failed.contains(channel.id) { return "The provider’s catch-up listings aren’t available." }
+        guard service.archive.offersTVCatchUp(for: channel) else { return "The provider hasn’t listed catch-up for this channel." }
+        if service.archive.panelZone(for: channel) == nil { return "Catch-up unavailable: provider time zone unknown." }
+        let now = Date.now
+        let program = ((replays.programs[channel.id] ?? []) + currentTVGuide(at: now))
+            .first { $0.start <= now && now < $0.end }
+        guard let program else { return "Catch-up unavailable: no current program in the guide." }
+        return replayRules(for: channel).availability(program, now: now).reason
+            ?? "Start from Beginning isn’t available yet."
     }
 
     private func rewindFromLive() {
@@ -374,7 +408,7 @@ struct TVLivePlayerView: View {
     private func moveEarlier(_ next: inout TVChannelSurf) {
         let selected = channels[next.row]
         let earliest = replayRules(for: selected).earliest(now: next.openedAt)
-        if replayRules(for: selected).canCheckListings { loadReplays(for: selected) }
+        if service.archive.canCheckTVListings(for: selected) { loadReplays(for: selected) }
         next.moveEarlier(in: listings(at: next.row), earliest: earliest)
     }
 
@@ -421,7 +455,7 @@ struct TVLivePlayerView: View {
         return TVLivePlayerAction.available(
             state: session.state, canRetry: session.canRetry, isFavorite: service.isFavorite(channel),
             hasPicture: hasPicture, isReplay: isReplay, canStartOver: startOverProgram != nil,
-            hasCatchUp: replayRules(for: channel).isOffered, hasFeedBrowser: true,
+            hasCatchUp: service.archive.offersTVCatchUp(for: channel), hasFeedBrowser: true,
             hasPrevious: previousChannel != nil, isMuted: mute.isMuted)
     }
 
@@ -480,10 +514,9 @@ struct TVLivePlayerView: View {
             return service.guidePrograms(for: channel, overlapping: DateInterval(start: surf.openedAt, end: end))
         }
         let guide = service.guidePrograms(for: channel, overlapping: DateInterval(start: earliest, end: end))
-        guard let archived = replays.programs[channel.id], let first = guide.first?.start else {
-            return guide.isEmpty ? replays.programs[channel.id] ?? [] : guide
-        }
-        return archived.filter { $0.end <= first } + guide
+        guard let archived = replays.programs[channel.id], !archived.isEmpty else { return guide }
+        let visible = archived.filter { $0.end > earliest && $0.start < end }
+        return (TVReplayRules.uncoveredGuide(guide, behind: visible) + visible).sorted { $0.start < $1.start }
     }
 
     // MARK: Overlays
@@ -500,9 +533,9 @@ struct TVLivePlayerView: View {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     TVLivePlayerChrome(channel: channel, program: service.programPair(for: channel),
                                        archive: session.activeArchive, position: replayPosition(at: context.date),
-                                       pendingSeek: pendingSeek, notice: notice,
+                                       pendingSeek: pendingSeek, notice: notice ?? catchUpNotice,
                                        actions: layer == .controls ? actions : [], selected: action,
-                                       hasCatchUp: replayRules(for: channel).isOffered,
+                                       hasCatchUp: service.archive.offersTVCatchUp(for: channel),
                                        chips: layer == .controls ? streamChips : [],
                                        score: layer == .controls ? streamScore : nil, caption: caption(for:))
                 }
@@ -560,8 +593,8 @@ struct TVLivePlayerView: View {
 /// Earlier programs the provider listed, per channel, kept while the player is open.
 @MainActor private struct TVReplayListings {
     var programs: [String: [EPGProgram]] = [:]
-    var flags: [String: [Int64: Bool]] = [:]
     var loading = Set<String>()
+    var failed = Set<String>()
     var nextLoad: [String: Date] = [:]
 
     func isStale(_ channelID: String, now: Date) -> Bool { (nextLoad[channelID] ?? .distantPast) <= now }
@@ -572,11 +605,9 @@ struct TVLivePlayerView: View {
         guard let result else { return }
         nextLoad[channelID] = result.fetchedAt.addingTimeInterval(
             result.failed ? LiveTVArchiveCenter.failedListingFreshness : LiveTVArchiveCenter.listingFreshness)
-        guard !result.failed else { return }
+        if result.failed { failed.insert(channelID); return }
+        failed.remove(channelID)
         programs[channelID] = result.listings.map(\.program)
-        flags[channelID] = Dictionary(result.listings.compactMap { listing in
-            listing.hasArchive.map { (TVReplayRules.key(listing.program.start), $0) }
-        }, uniquingKeysWith: { first, _ in first })
     }
 }
 

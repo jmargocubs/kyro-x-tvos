@@ -806,7 +806,7 @@ final class LiveTVService {
                     guideID: record.epgChannelID?.nilIfEmpty ?? String(streamID), name: name, streamURL: streamURL,
                     logoURL: record.streamIcon.flatMap(Self.webURL),
                     category: record.categoryID.flatMap { categoryNames[$0] } ?? "Other", streamID: streamID,
-                    archive: record.archiveSupport))
+                    archive: record.archiveSupport, archiveExplicitlyDisabled: record.tvArchive == 0 ? true : nil))
                 accepted += 1
             }
             let final = LiveTVImportCount(processed: processed, total: total, accepted: accepted,
@@ -2166,6 +2166,22 @@ extension LiveTVService {
     func panelClock(providerID: UUID) -> LiveTVPanelClock? {
         providers.first { $0.id == providerID }?.panelClock
     }
+
+    #if os(tvOS)
+    /// Recover clocks that predate the archive fields without re-importing a large catalog.
+    func refreshTVArchiveClock(providerID: UUID) async {
+        guard let source = loadSourceConfiguration(providerID: providerID), source.kind == .xtream,
+              let server = source.serverURL, let username = source.username, let password = source.password,
+              let url = try? XtreamURLBuilder.apiURL(server: server, username: username, password: password),
+              let data = try? await fetch(url, maximumBytes: 1024 * 1024),
+              let account = try? XtreamResponseParser.accountDetails(from: data),
+              account.panelClock.resolvedTimeZone != nil,
+              let index = providers.firstIndex(where: { $0.id == providerID }),
+              providers[index].panelClock?.resolvedTimeZone == nil else { return }
+        providers[index].panelClock = account.panelClock
+        persistProviders()
+    }
+    #endif
 
     /// `get_simple_data_table` for one channel: its past and future listings with `has_archive`.
     func fetchArchiveListingData(for channel: LiveTVChannel) async throws -> Data {
