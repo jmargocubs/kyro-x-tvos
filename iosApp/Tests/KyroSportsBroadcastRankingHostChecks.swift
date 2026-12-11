@@ -178,6 +178,105 @@ enum KyroSportsBroadcastRankingHostChecks {
         check(visible.contains(.rewindLive) && visible.contains(.startOver) && !visible.contains(.returnToLive) &&
               archivedActions.contains(.returnToLive) && !archivedActions.contains(.rewindLive),
               "remote transport actions switch from live rewind and restart to replay transport and Return to Live")
+        try tennisReproduction(provider: provider)
+    }
+
+    static func tennisReproduction(provider: UUID) throws {
+        let start = ISO8601DateFormatter().date(from: "2026-12-11T15:10:00Z")!
+        let now = start.addingTimeInterval(75 * 60)
+        let exact = "Tennis 02: ATP Next Gen Finals: Kouame, Moise - Sakamoto, Rei @ 11 Dec 10:10 AM ET"
+        func player(_ name: String, _ id: String) -> KyroGameTeam {
+            .init(team: .init(id: id, league: .atp, abbreviation: id, nickname: name))
+        }
+        func event(home: String = "Rei Sakamoto", away: String = "Moïse Kouamé",
+                   singles: Bool = true) -> KyroSportsGame {
+            .init(id: .init(provider: "fixture", league: .atp, rawID: "ng"), league: .atp, startTime: start,
+                  status: .live, statusDetail: "Third set", home: player(home, "one"), away: player(away, "two"),
+                  tournament: "Next Gen ATP Finals", isSingles: singles)
+        }
+        func feed(_ title: String, _ id: Int = 42) -> LiveTVChannel {
+            .init(id: provider.uuidString + ":\(id)", guideID: nil, name: title, streamURL: URL(string: "https://example.invalid/\(id)")!,
+                  logoURL: nil, category: "ATP Tennis", streamID: id)
+        }
+        let game = event()
+        let fixtures: [(String, Bool)] = [
+            (exact, true),
+            ("ATP Next Generation Finals: Rei Sakamoto vs M. Kouamé @ 11 December 2026 10:10 AM ET", true),
+            (exact.replacingOccurrences(of: "10:10 AM ET", with: "3:10 PM UTC"), true),
+            (exact.replacingOccurrences(of: "11 Dec", with: "10 Dec"), false),
+            (exact.replacingOccurrences(of: "11 Dec", with: "11 Dec 2025"), false),
+            (exact.replacingOccurrences(of: "10:10 AM ET", with: "10:10 AM PT"), false),
+            (exact.replacingOccurrences(of: "10:10 AM ET", with: "10:10 AM"), false),
+            (exact + " / 11 Dec 11:30 AM ET", false),
+            (exact + " Replay", false),
+            (exact.replacingOccurrences(of: "Kouame, Moise", with: "Kouame, Jean"), false),
+            (exact.replacingOccurrences(of: "Kouame, Moise", with: "Diallo, Gabriel"), false),
+            (exact.replacingOccurrences(of: "Kouame, Moise", with: "Kouame, M.")
+                .replacingOccurrences(of: "Sakamoto, Rei", with: "Sakamoto, R."), false),
+            (exact.replacingOccurrences(of: "Next Gen Finals", with: "Rome Masters"), false),
+            (exact.replacingOccurrences(of: "Kouame, Moise", with: "Kouame, Moise / Diallo, Gabriel"), false),
+        ]
+        let channels = fixtures.enumerated().map { feed($0.element.0, $0.offset + 100) }
+        let evidence = KyroSportsStreamMatcher.matchSynchronously(request: .init(game: game, now: now),
+                                                                 channels: channels, guide: nil)
+        let candidates = evidence.matches + evidence.overflowMatches
+        precondition(candidates.contains { $0.channel.id == channels[0].id && $0.program == nil },
+                     "reported feed is discovered even without an EPG row")
+        precondition(!TVSmartStreamSelection.namesKickoff(exact, at: start), "old strict gate rejects the owner’s date format")
+        let confirmed = candidates.filter { KyroSportsStreamMatcher.hasStrictTVEventIdentity($0, game: game, now: now) }
+        let health = KyroSportsRankingInput(health: TVSmartStreamSelection.sportsHealth([
+            channels[9].id: [.init(date: now, started: true, secondsToStart: 1, stable: true, height: 1080)]
+        ], now: now))
+        let ranked = KyroSportsBroadcastRanking.order(confirmed, game: game, context: .init(game: game), input: health, now: now)
+        let queue = TVSmartStreamSelection.sportsQueue(ranked, feed: {
+            .init(id: $0.channel.id, url: $0.channel.streamURL, streamID: $0.channel.streamID, name: $0.channel.name, favorite: false)
+        }, provider: provider, limit: 3)
+        let expected = Set(zip(channels, fixtures).filter { $0.1.1 }.map { $0.0.id })
+        precondition(Set(queue.map(\.channel.id)) == expected, "direct tap must enqueue exactly the three labeled verified feeds")
+        precondition(KyroSportsStreamMatcher.tennisTVIdentity(feed(exact), game: game, now: start.addingTimeInterval(86_400))
+                     == .outsideLiveWindow)
+        precondition(KyroSportsStreamMatcher.tennisTVIdentity(feed(exact), game: event(singles: false), now: now)
+                     == .outsideLiveWindow)
+        let sameSurname = event(home: "Rei Sakamoto", away: "Riku Sakamoto")
+        let sameTitle = exact.replacingOccurrences(of: "Kouame, Moise", with: "Sakamoto, Riku")
+        precondition(KyroSportsStreamMatcher.tennisTVIdentity(feed(sameTitle), game: sameSurname, now: now) == .confirmed)
+        precondition(KyroSportsStreamMatcher.tennisTVIdentity(feed(sameTitle.replacingOccurrences(of: "Sakamoto, Riku", with: "Sakamoto, R.")),
+                                                            game: sameSurname, now: now) == .ambiguousPlayers)
+        func guideMatch(_ title: String) -> KyroSportsStreamMatch {
+            .init(id: "guide-case", channel: feed(sameTitle),
+                  program: .init(channelID: "event-only", start: start, end: now.addingTimeInterval(1200), title: title),
+                  confidence: .high, score: 100, reasons: [], isStale: false, isAutoPlayEligible: true)
+        }
+        precondition(!KyroSportsStreamMatcher.hasStrictTVEventIdentity(guideMatch("Sakamoto vs Sakamoto"),
+                                                                     game: sameSurname, now: now))
+        precondition(KyroSportsStreamMatcher.hasStrictTVEventIdentity(guideMatch("Rei Sakamoto vs Sakamoto, Riku"),
+                                                                    game: sameSurname, now: now))
+        var guided = feed(exact)
+        guided = .init(id: guided.id, guideID: "event-only", name: guided.name, streamURL: guided.streamURL,
+                       logoURL: nil, category: guided.category, streamID: guided.streamID)
+        let wrongGuide = EPGDocument(channels: [.init(id: "event-only", displayNames: [guided.name])],
+            programs: [.init(channelID: "event-only", start: start, end: now.addingTimeInterval(3600),
+                             title: "Rei Sakamoto vs Gabriel Diallo")])
+        let wrongIndex = try EPGIndex(document: wrongGuide, fetchedAt: now, now: now, limits: EPGLimits())
+        let conflicting = KyroSportsStreamMatcher.matchSynchronously(request: .init(game: game, now: now),
+                                                                     channels: [guided], guide: wrongIndex)
+        precondition(conflicting.matches.isEmpty && conflicting.diagnostics.tennisCatalogVetoes["conflictingCurrentGuide"] == 1)
+        print("PASS tennis no-EPG direct queue: 3/3 positives, 0/11 false autoplay; shared surnames and doubles checked separately")
+        print("PASS tennis: a unique, fresh, conflicting current guide vetoes a dedicated slot")
+
+        let catalog = channels + (0..<5_000).map { feed("Sports backup slot \($0)", 1_000 + $0) }
+        let index = KyroSportsChannelIndex.build(channels: catalog, providerID: provider)!
+        let request = KyroSportsStreamMatchRequest(game: game, now: now)
+        let samples = (0..<21).map { _ -> Double in
+            let started = ProcessInfo.processInfo.systemUptime
+            let found = KyroSportsStreamMatcher.match(request: request, index: index, guide: nil, guideKeys: nil)
+            let verified = (found.matches + found.overflowMatches)
+                .filter { KyroSportsStreamMatcher.hasStrictTVEventIdentity($0, game: game, now: now) }
+            precondition(Set(verified.map(\.channel.id)) == expected)
+            return (ProcessInfo.processInfo.systemUptime - started) * 1_000
+        }.sorted()
+        print(String(format: "Tennis warm candidate retrieval + identity, %d channels / %d samples: p50 %.2f ms, p95 %.2f ms",
+                     catalog.count, samples.count, samples[10], samples[19]))
     }
 }
 #endif

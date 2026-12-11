@@ -452,6 +452,38 @@ enum TVSmartStreamSelection {
         return event.month == month && event.day == day
             && event.hour == hour % 12 + (groups.5 == "PM" ? 12 : 0) && event.minute == minute
     }
+
+    /// Dated event slots used by tennis providers (e.g. "11 Dec 10:10 AM ET").
+    /// Match the date in the advertised zone, not the device zone. Unzoned, repeated or
+    /// malformed timestamps are never promoted to confirmed identity.
+    static func tennisKickoff(_ name: String, at kickoff: Date) -> (agrees: Bool, prefix: String) {
+        let text = name.uppercased()
+        let named = text.matches(of:
+            #/\b(\d{1,2})\s+(JAN(?:UARY)?|FEB(?:RUARY)?|MAR(?:CH)?|APR(?:IL)?|MAY|JUN(?:E)?|JUL(?:Y)?|AUG(?:UST)?|SEP(?:TEMBER)?|OCT(?:OBER)?|NOV(?:EMBER)?|DEC(?:EMBER)?)\.?(?:\s+(20\d{2}))?\s+@?\s*(\d{1,2}):(\d{2})\s*(AM|PM)\s+(ET|CT|MT|PT|UTC|GMT)\b/#)
+        if named.isEmpty {
+            guard namesKickoff(name, at: kickoff), let at = name.lastIndex(of: "@") else { return (false, "") }
+            return (true, String(name[..<at]))
+        }
+        guard named.count == 1, let match = named.first else { return (false, "") }
+        let g = match.output
+        let months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+        guard let day = Int(g.1), let month = months.firstIndex(of: String(g.2.prefix(3))),
+              let hour = Int(g.4), (1...12).contains(hour), let minute = Int(g.5), (0...59).contains(minute),
+              let zone = ["ET": "America/New_York", "CT": "America/Chicago", "MT": "America/Denver",
+                          "PT": "America/Los_Angeles", "UTC": "UTC", "GMT": "UTC"][String(g.7)]
+                .flatMap(TimeZone.init(identifier:)) else { return (false, "") }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let expected = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: kickoff)
+        let explicitYear = g.3.flatMap { Int($0) }
+        let prefix = String(text[..<match.range.lowerBound])
+        // A second dated/time annotation is contradictory, not evidence to cherry-pick.
+        guard text.matches(of: #/\b\d{1,2}:\d{2}\s*(?:AM|PM)\s+(?:ET|CT|MT|PT|UTC|GMT)\b/#).count == 1,
+              text.matches(of: #/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/#).isEmpty
+        else { return (false, "") }
+        return (expected.month == month + 1 && expected.day == day && expected.hour == hour % 12 + (g.6 == "PM" ? 12 : 0)
+                    && expected.minute == minute && (explicitYear == nil || explicitYear == expected.year), prefix)
+    }
 }
 
 /// Experimental 6: what Sports Watch Live considered, confirmed and ranked, for the lifecycle

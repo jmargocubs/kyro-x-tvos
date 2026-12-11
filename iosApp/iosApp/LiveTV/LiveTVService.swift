@@ -1096,8 +1096,22 @@ final class LiveTVService {
               discovery.tvEvidenceRevision == .init(providerID: providerID, catalogRevision: revision,
                                                      guideGeneration: generation) else { return [] }
         let matches = discovery.matches + discovery.overflowMatches
-        let strict = matches.filter { KyroSportsStreamMatcher.hasStrictTVEventIdentity($0, game: game, now: now) }
-            .sorted(by: KyroSportsStreamMatcher.rankedBefore)
+        var tennisVerdicts: [String: Int] = [:]
+        let strict = matches.filter { match in
+            if (game.league == .atp || game.league == .wta), match.source == .channelName {
+                let verdict = KyroSportsStreamMatcher.tennisTVIdentity(match.channel, game: game, now: now)
+                tennisVerdicts[verdict.rawValue, default: 0] += 1
+                return verdict == .confirmed
+            }
+            return KyroSportsStreamMatcher.hasStrictTVEventIdentity(match, game: game, now: now)
+        }.sorted(by: KyroSportsStreamMatcher.rankedBefore)
+        for (reason, count) in discovery.diagnostics.tennisCatalogVetoes {
+            tennisVerdicts[reason, default: 0] += count
+        }
+        if !tennisVerdicts.isEmpty {
+            let detail = tennisVerdicts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+            KyroLifecycleJournal.record("sports", "tv_tennis_slot_identity", detail)
+        }
         guard strict.contains(where: { $0.source == .guide }) else { return strict }
         var listing: (guide: EPGIndex, index: KyroSportsChannelIndex, keys: [String: [Int32]])?
         if let guide = guideIndexes[providerID], let index = await sportsChannelIndex(for: providerID),

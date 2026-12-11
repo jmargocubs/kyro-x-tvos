@@ -64,6 +64,7 @@ struct KyroSportsStreamMatchDiagnostics: Equatable, Sendable {
     var nameCandidates = 0
     /// Every accepted event match, before the initial list and the overflow bound.
     var acceptedMatches = 0
+    var tennisCatalogVetoes: [String: Int] = [:]
     var matchDuration: TimeInterval = 0
 
     static func == (lhs: Self, rhs: Self) -> Bool { true }
@@ -130,11 +131,27 @@ enum KyroSportsStreamMatcher {
     #if os(tvOS) || KYRO_SPORTS_RANKING_HOST_TESTS
     /// Preserve weaker discovery leads for manual selection, but do not use them for a smart tune.
     static func hasStrictTVEventIdentity(_ match: KyroSportsStreamMatch, game: KyroSportsGame, now: Date) -> Bool {
-        guard match.isAutoPlayEligible, !game.isStartTimeTBD, let start = game.startTime else { return false }
+        guard !game.isStartTimeTBD, let start = game.startTime else { return false }
         switch match.source {
         case .guide:
-            return !match.isStale && match.program?.isAiring(at: now) == true
+            guard match.isAutoPlayEligible, !match.isStale, let program = match.program,
+                  program.isAiring(at: now) else { return false }
+            if (game.league == .atp || game.league == .wta), game.isSingles {
+                let title = phraseTokens(program.title)
+                guard !title.contains("doubles") else { return false }
+                let home = phraseTokens(game.home.team.fullName), away = phraseTokens(game.away.team.fullName)
+                if let surname = home.last, surname == away.last {
+                    return home != away && home.count >= 2 && away.count >= 2
+                        && title.filter { $0 == surname }.count >= 2
+                        && hasFullTennisName(home, in: title) && hasFullTennisName(away, in: title)
+                }
+            }
+            return true
         case .channelName:
+            if game.league == .atp || game.league == .wta {
+                return tennisTVIdentity(match.channel, game: game, now: now) == .confirmed
+            }
+            guard match.isAutoPlayEligible else { return false }
             let context = MatchContext(game: game)
             let name = analyze(match.channel.name, context: context)
             let category = analyze(match.channel.category, context: context)
@@ -143,6 +160,68 @@ enum KyroSportsStreamMatcher {
         case .manual, .broadcaster:
             return false
         }
+    }
+
+    enum TVTennisIdentity: String, Equatable {
+        case confirmed, outsideLiveWindow, missingOrConflictingKickoff, missingTournament, ambiguousPlayers, nonEvent
+    }
+
+    /// A dedicated singles slot can establish event identity without an EPG. This rule
+    /// deliberately does not use the discovery score, prior play or video quality.
+    static func tennisTVIdentity(_ channel: LiveTVChannel, game: KyroSportsGame, now: Date) -> TVTennisIdentity {
+        guard game.status.isLive, game.isSingles, !game.isStartTimeTBD, let start = game.startTime,
+              (-15 * 60...6 * 3_600).contains(now.timeIntervalSince(start)) else { return .outsideLiveWindow }
+        let context = MatchContext(game: game)
+        let name = analyze(channel.name, context: context)
+        let category = analyze(channel.category, context: context)
+        let words = Set(phraseTokens(channel.name + " " + channel.category))
+        guard !name.isRejected, !category.isRejected, !words.contains("doubles"),
+              !words.contains(game.league == .atp ? "wta" : "atp") else { return .nonEvent }
+        let kickoff = TVSmartStreamSelection.tennisKickoff(channel.name, at: start)
+        guard kickoff.agrees else { return .missingOrConflictingKickoff }
+        var pieces = kickoff.prefix.components(separatedBy: ":")
+        guard pieces.count >= 2, let pair = pieces.popLast() else { return .missingTournament }
+        let header = pieces.joined(separator: " ")
+        guard let tournament = game.tournament, let expected = tennisTournamentKey(tournament),
+              contains(expected, in: tennisTournamentWords(header)) else { return .missingTournament }
+        let sides = pair
+            .replacingOccurrences(of: #"\s+(?:VS\.?|V\.?|VERSUS|[-–—])\s+"#, with: "|",
+                                  options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: CharacterSet(charactersIn: " @\t"))
+            .split(separator: "|", omittingEmptySubsequences: false)
+        guard sides.count == 2 else { return .ambiguousPlayers }
+        let left = phraseTokens(String(sides[0])), right = phraseTokens(String(sides[1]))
+        let home = phraseTokens(game.home.team.fullName), away = phraseTokens(game.away.team.fullName)
+        let allowInitial = home.last != away.last
+        func strength(_ tokens: [String], for player: [String]) -> Int {
+            guard tokens.count >= 2, player.count >= 2, let surname = player.last,
+                  let initial = player.first?.first else { return 0 }
+            if tokens == player || tokens == [surname] + player.dropLast() { return 2 }
+            if allowInitial, (tokens == [String(initial), surname] || tokens == [surname, String(initial)]) { return 1 }
+            return 0
+        }
+        let forward = (strength(left, for: home), strength(right, for: away))
+        let reverse = (strength(left, for: away), strength(right, for: home))
+        func identifiable(_ sides: (Int, Int)) -> Bool {
+            min(sides.0, sides.1) >= 1 && max(sides.0, sides.1) == 2
+        }
+        guard identifiable(forward) != identifiable(reverse) else { return .ambiguousPlayers }
+        return .confirmed
+    }
+
+    private static func tennisTournamentKey(_ name: String) -> [String]? {
+        let words = tennisTournamentWords(name)
+        return words.count >= 2 ? words : nil
+    }
+
+    private static func hasFullTennisName(_ player: [String], in tokens: [String]) -> Bool {
+        guard let surname = player.last else { return false }
+        return contains(player, in: tokens) || contains([surname] + player.dropLast(), in: tokens)
+    }
+
+    private static func tennisTournamentWords(_ text: String) -> [String] {
+        phraseTokens(text).filter { !["atp", "wta", "tennis"].contains($0) }
+            .map { $0 == "generation" ? "gen" : $0 }
     }
     #endif
 
@@ -262,8 +341,29 @@ enum KyroSportsStreamMatcher {
             if number.isMultiple(of: 256), Task.isCancelled {
                 return finish(emptyResult(for: request, guide: guide, cancelled: true))
             }
-            if let candidate = evaluate(channelName: index.channels[offset], context: context, stale: stale) {
+            let channel = index.channels[offset]
+            switch assess(channelName: channel, context: context, stale: stale) {
+            case .accepted(let candidate):
+                #if os(tvOS) || KYRO_SPORTS_RANKING_HOST_TESTS
+                if (game.league == .atp || game.league == .wta), !stale, let guide,
+                   let key = guide.channelKey(guideID: channel.guideID, name: channel.name),
+                   guideKeys?[key]?.count == 1, let current = guide.nowNext(channelKey: key, at: request.now).current {
+                    let guideEvidence = analyze(current.title, context: context)
+                    if (guideEvidence.anySide && guideEvidence.isRejected)
+                        || (guideEvidence.conflict && !guideEvidence.anySide) {
+                        diagnostics.tennisCatalogVetoes["conflictingCurrentGuide", default: 0] += 1
+                        continue
+                    }
+                }
+                #endif
                 offer(offset, candidate)
+            case .rejected(let reason):
+                #if os(tvOS) || KYRO_SPORTS_RANKING_HOST_TESTS
+                if game.league == .atp || game.league == .wta {
+                    diagnostics.tennisCatalogVetoes[reason.rawValue, default: 0] += 1
+                }
+                #endif
+                break
             }
         }
 
@@ -805,7 +905,14 @@ enum KyroSportsStreamMatcher {
 
     static func analyze(_ text: String, context: MatchContext) -> Evidence {
         var evidence = Evidence()
-        let segments = segments(of: text)
+        #if os(tvOS) || KYRO_SPORTS_RANKING_HOST_TESTS
+        let analysisText = context.game.league == .atp || context.game.league == .wta
+            ? text.replacingOccurrences(of: #"(?<=\p{L}),\s+(?=\p{L})"#, with: " ", options: .regularExpression)
+            : text
+        #else
+        let analysisText = text
+        #endif
+        let segments = segments(of: analysisText)
         let allTokens = segments.flatMap { $0 }
         for segment in segments {
             evidence.home = max(evidence.home, context.home.strength(in: segment))
