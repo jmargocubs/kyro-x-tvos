@@ -12,7 +12,7 @@ iosApp/Tests/KyroSettingsIntegrationTests.swift:generic-api-key:164
 iosApp/Tests/KyroSettingsIntegrationTests.swift:generic-api-key:165
 iosApp/iosApp/Kyro/LiveTVNavigation/KyroLiveTVNavigationPreferences.swift:generic-api-key:233
 iosApp/iosApp/Kyro/Shell/KyroGlobalNavigation.swift:generic-api-key:194
-iosApp/iosApp/LiveTV/LiveTVService.swift:generic-api-key:186
+iosApp/iosApp/LiveTV/LiveTVService.swift:generic-api-key:190
 iosApp/iosApp/Pairing/LiveTV/LiveTVPairingSession.swift:generic-api-key:29
 iosApp/iosApp/Shared/Diagnostics/DiagnosticsConsentStore.swift:generic-api-key:58
 iosApp/iosApp/Shared/Diagnostics/DiagnosticsDestination.swift:generic-api-key:22

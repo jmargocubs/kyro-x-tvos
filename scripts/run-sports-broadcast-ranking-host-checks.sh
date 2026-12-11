@@ -25,9 +25,11 @@ done
 xcrun swiftc -D KYRO_SMART_STREAM_HOST_CHECKS -D KYRO_STANDALONE_TESTS -D KYRO_SPORTS_RANKING_HOST_TESTS -D KYRO_CHANNEL_HOST_TESTS \
   -parse-as-library -Onone -o "$OUTPUT/ranking" \
   iosApp/Tests/KyroSportsBroadcastRankingHostChecks.swift \
+  iosApp/Tests/KyroTVSportsIdentityCorpus.swift \
   "$OUTPUT/LiveTVModels.swift" "$OUTPUT/ArchivePolicy.swift" "$OUTPUT/TransportControl.swift" "${EXTRA[@]}" \
   "$LIVE"/EPG/*.swift "$LIVE"/LiveTVChannelSnapshot.swift \
   iosApp/iosApp/tvOS/LiveTV/{TVSmartStreamSelection,TVChannelSurf}.swift \
+  iosApp/iosApp/tvOS/Sports/{TVSportsIntelligenceEngine,TVSportsExtendedSchedule}.swift \
   "$SPORTS"/Playback/KyroSports{PlaybackCoordinator,StreamPresentation}.swift \
   "$SPORTS"/Matching/KyroSports{StreamMatcher,ChannelIndex,BroadcastRanking}.swift \
   "$SPORTS"/Models/KyroSports{Models,DateBrowsing}.swift \

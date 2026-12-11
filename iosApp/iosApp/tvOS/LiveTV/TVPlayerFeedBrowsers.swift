@@ -140,12 +140,17 @@ struct TVPlayerAlternateFeeds: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage(TVAlternateFeedLimit.storageKey) private var showTen = false
     @State private var tab: Tab = .alternates
-    @State private var feeds: [LiveTVChannel] = []
+    @State private var rankedFeeds: [LiveTVService.TVPlayerRankedFeed] = []
     @State private var summaries: [String: TVSmartStreamSelection.Summary] = [:]
     @State private var isLoading = true
     @State private var selection: String?
     @State private var notice: String?
     @FocusState private var focus: Focus?
+
+    private var feeds: [LiveTVChannel] { rankedFeeds.map(\.channel) }
+    private var rankedByID: [String: LiveTVService.TVPlayerRankedFeed] {
+        Dictionary(uniqueKeysWithValues: rankedFeeds.map { ($0.channel.id, $0) })
+    }
 
     private var limit: Int { TVAlternateFeedLimit.limit(expanded: showTen) }
     private static let listLimit = 20
@@ -200,7 +205,7 @@ struct TVPlayerAlternateFeeds: View {
         }
         .onExitCommand { dismiss() }
         .task {
-            feeds = await service.tvAlternateFeeds(for: current, among: channels, limit: limit)
+            rankedFeeds = await service.tvRankedPlayerFeeds(for: current, among: channels, limit: limit)
             refreshSummaries()
             if !Task.isCancelled { isLoading = false }
         }
@@ -216,12 +221,17 @@ struct TVPlayerAlternateFeeds: View {
                 }
                 return
             }
+            // Manual uncertain leads tune directly on explicit viewer selection; verified feeds re-verify.
+            if let item = rankedByID[requested], !item.isVerified {
+                if onTune(item.channel) { dismiss() } else { notice = "\(item.channel.name) is no longer available." }
+                return
+            }
             notice = "Checking this feed…"
             // An airing can change while this overlay is open. Check again before the only tune.
-            let latest = await service.tvAlternateFeeds(for: current, among: channels, limit: limit)
+            let latest = await service.tvRankedPlayerFeeds(for: current, among: channels, limit: limit)
             guard !Task.isCancelled else { return }
-            if let match = latest.first(where: { $0.id == requested }), onTune(match) { dismiss() }
-            else { notice = "That feed is no longer confirmed."; feeds = latest; refreshSummaries() }
+            if let match = latest.first(where: { $0.channel.id == requested }), onTune(match.channel) { dismiss() }
+            else { notice = "That feed is no longer confirmed."; rankedFeeds = latest; refreshSummaries() }
         }
     }
 
@@ -266,12 +276,20 @@ struct TVPlayerAlternateFeeds: View {
         let isCurrent = channel.id == current.id
         let summary = tab == .alternates ? summaries[channel.id] : nil
         let content = summary.map(TVSmartStreamSelection.cardContent)
+        let rankedInfo = tab == .alternates ? rankedByID[channel.id] : nil
         return Button { selection = channel.id } label: {
             VStack(alignment: .leading, spacing: 9) {
-                if summary != nil || isCurrent {
+                if summary != nil || isCurrent || rankedInfo != nil {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 12) {
                             if let summary { TVStreamScoreBadge(summary: summary) }
+                            if let rankedInfo, !isCurrent {
+                                Text(rankedInfo.isVerified ? "Verified" : "Uncertain · Manual")
+                                    .font(.system(size: 18, weight: .bold))
+                                    .padding(.horizontal, 10).padding(.vertical, 4)
+                                    .background(rankedInfo.isVerified ? Color.green.opacity(0.28) : Color.orange.opacity(0.32),
+                                                in: Capsule())
+                            }
                             Spacer(minLength: 8)
                             if isCurrent { TVFeedNowPlaying() }
                         }
@@ -288,7 +306,10 @@ struct TVPlayerAlternateFeeds: View {
                         .fixedSize(horizontal: false, vertical: true)
                     if service.archive.offersTVCatchUp(for: channel) { TVCatchUpBadge(compact: true) }
                 }
-                if let quality = content?.quality {
+                if let tags = rankedInfo?.tags, !tags.isEmpty {
+                    Text(tags.joined(separator: " · "))
+                        .font(.system(size: 20, weight: .semibold)).opacity(0.92).lineLimit(1)
+                } else if let quality = content?.quality {
                     Text(quality).font(.system(size: 21, weight: .semibold)).opacity(0.9)
                         .lineLimit(1).minimumScaleFactor(0.8)
                 } else if summary == nil, !isCurrent, !channel.category.isEmpty {
@@ -298,6 +319,9 @@ struct TVPlayerAlternateFeeds: View {
                 if let evidence = content?.evidence {
                     Text(evidence).font(.system(size: 19, weight: .medium)).opacity(0.78)
                         .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                } else if let rankedInfo, !isCurrent {
+                    Text(rankedInfo.evidenceLabel).font(.system(size: 19, weight: .medium)).opacity(0.82)
+                        .lineLimit(1)
                 }
             }
             .frame(width: Self.cardWidth, alignment: .topLeading)

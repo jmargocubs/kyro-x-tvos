@@ -428,61 +428,185 @@ enum TVSmartStreamSelection {
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
     }
 
+    private static let kickoffZoneIdentifiers: [String: String] = [
+        "ET": "America/New_York", "CT": "America/Chicago", "MT": "America/Denver", "PT": "America/Los_Angeles",
+        "UTC": "UTC", "GMT": "UTC"
+    ]
+
+    private static let kickoffFixedZoneOffsets: [String: Int] = [
+        "EST": -5 * 3_600, "EDT": -4 * 3_600, "CST": -6 * 3_600, "CDT": -5 * 3_600,
+        "MST": -7 * 3_600, "MDT": -6 * 3_600, "PST": -8 * 3_600, "PDT": -7 * 3_600,
+        "BST": 1 * 3_600, "CET": 1 * 3_600, "CEST": 2 * 3_600
+    ]
+
+    private static func kickoffTimeZone(_ abbreviation: String) -> TimeZone? {
+        if let id = kickoffZoneIdentifiers[abbreviation] { return TimeZone(identifier: id) }
+        if let seconds = kickoffFixedZoneOffsets[abbreviation] { return TimeZone(secondsFromGMT: seconds) }
+        return nil
+    }
+
+    /// Counts every explicit zoned timestamp annotation in `text` (ISO-8601, 12-hour zoned, or
+    /// 24-hour zoned). Any string with more than one annotation is contradictory and fails closed.
+    private static func kickoffAnnotationCount(in uppercased: String) -> Int {
+        let iso = uppercased.matches(of: #/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})/#).count
+        let clock12 = uppercased.matches(of:
+            #/\b\d{1,2}:\d{2}\s*(?:AM|PM)\s+(?:ET|CT|MT|PT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|UTC|GMT|BST|CET|CEST)\b/#).count
+        let clock24 = uppercased.matches(of:
+            #/\b(?:[01]?\d|2[0-3]):[0-5]\d\s+(?:ET|CT|MT|PT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|UTC|GMT|BST|CET|CEST)\b/#).count
+        return iso + clock12 + clock24
+    }
+
+    /// Extracts an explicit doubleheader game number ("Game 1", "Gm 2", "G1") when present.
+    static func doubleheaderGameNumber(in text: String) -> Int? {
+        let upper = text.uppercased()
+        let matches = upper.matches(of: #/\b(?:GAME|GM\.?|G)\s*([12])\b/#)
+        let numbers = Set(matches.compactMap { Int($0.output.1) })
+        return numbers.count == 1 ? numbers.first : nil
+    }
+
+    /// True when both strings specify explicit doubleheader game numbers and they disagree.
+    static func doubleheaderConflicts(_ lhs: String, _ rhs: String) -> Bool {
+        guard let a = doubleheaderGameNumber(in: lhs), let b = doubleheaderGameNumber(in: rhs) else { return false }
+        return a != b
+    }
+
+    /// Parses a single explicit zoned timestamp in `name` and returns its absolute delta in seconds
+    /// from `kickoff`, or `nil` if unzoned, malformed, or containing multiple timestamps.
+    static func zonedKickoffDelta(_ name: String, from kickoff: Date) -> TimeInterval? {
+        let upper = name.uppercased()
+        guard kickoffAnnotationCount(in: upper) == 1 else { return nil }
+        let formatter = ISO8601DateFormatter()
+        let iso = name.matches(of: #/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})/#)
+            .compactMap { formatter.date(from: String($0.output)) }
+        if iso.count == 1, let ts = iso.first { return abs(ts.timeIntervalSince(kickoff)) }
+        guard iso.isEmpty else { return nil }
+        func delta(year: Int?, month: Int, day: Int, hour: Int, minute: Int, zone: TimeZone) -> TimeInterval? {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
+            let expected = calendar.dateComponents([.year], from: kickoff)
+            var comps = DateComponents()
+            comps.year = year ?? expected.year ?? 2026
+            comps.month = month; comps.day = day; comps.hour = hour; comps.minute = minute; comps.timeZone = zone
+            guard let parsed = calendar.date(from: comps) else { return nil }
+            return abs(parsed.timeIntervalSince(kickoff))
+        }
+        let m12 = upper.matches(of:
+            #/\b(\d{1,2})\/(\d{1,2})\s+@?\s*(\d{1,2}):(\d{2})\s*(AM|PM)\s+(ET|CT|MT|PT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|UTC|GMT|BST|CET|CEST)\b/#)
+        if m12.count == 1, let g = m12.first?.output,
+           let mo = Int(g.1), let dy = Int(g.2), let hr = Int(g.3), (1...12).contains(hr),
+           let mn = Int(g.4), (0...59).contains(mn), let z = kickoffTimeZone(String(g.6)) {
+            return delta(year: nil, month: mo, day: dy, hour: hr % 12 + (g.5 == "PM" ? 12 : 0), minute: mn, zone: z)
+        }
+        let m24 = upper.matches(of:
+            #/\b(\d{1,2})\/(\d{1,2})\s+@?\s*([01]?\d|2[0-3]):([0-5]\d)\s+(ET|CT|MT|PT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|UTC|GMT|BST|CET|CEST)\b/#)
+        if m24.count == 1, let g = m24.first?.output,
+           let mo = Int(g.1), let dy = Int(g.2), let hr = Int(g.3),
+           let mn = Int(g.4), let z = kickoffTimeZone(String(g.5)) {
+            return delta(year: nil, month: mo, day: dy, hour: hr, minute: mn, zone: z)
+        }
+        let months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+        let n12 = upper.matches(of:
+            #/\b(\d{1,2})\s+(JAN(?:UARY)?|FEB(?:RUARY)?|MAR(?:CH)?|APR(?:IL)?|MAY|JUN(?:E)?|JUL(?:Y)?|AUG(?:UST)?|SEP(?:TEMBER)?|OCT(?:OBER)?|NOV(?:EMBER)?|DEC(?:EMBER)?)\.?(?:\s+(20\d{2}))?\s+@?\s*(\d{1,2}):(\d{2})\s*(AM|PM)\s+(ET|CT|MT|PT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|UTC|GMT|BST|CET|CEST)\b/#)
+        if n12.count == 1, let g = n12.first?.output,
+           let dy = Int(g.1), let mo = months.firstIndex(of: String(g.2.prefix(3))),
+           let hr = Int(g.4), (1...12).contains(hr), let mn = Int(g.5), (0...59).contains(mn),
+           let z = kickoffTimeZone(String(g.7)) {
+            return delta(year: g.3.flatMap { Int($0) }, month: mo + 1, day: dy,
+                         hour: hr % 12 + (g.6 == "PM" ? 12 : 0), minute: mn, zone: z)
+        }
+        let n24 = upper.matches(of:
+            #/\b(\d{1,2})\s+(JAN(?:UARY)?|FEB(?:RUARY)?|MAR(?:CH)?|APR(?:IL)?|MAY|JUN(?:E)?|JUL(?:Y)?|AUG(?:UST)?|SEP(?:TEMBER)?|OCT(?:OBER)?|NOV(?:EMBER)?|DEC(?:EMBER)?)\.?(?:\s+(20\d{2}))?\s+@?\s*([01]?\d|2[0-3]):([0-5]\d)\s+(ET|CT|MT|PT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|UTC|GMT|BST|CET|CEST)\b/#)
+        if n24.count == 1, let g = n24.first?.output,
+           let dy = Int(g.1), let mo = months.firstIndex(of: String(g.2.prefix(3))),
+           let hr = Int(g.4), let mn = Int(g.5), let z = kickoffTimeZone(String(g.6)) {
+            return delta(year: g.3.flatMap { Int($0) }, month: mo + 1, day: dy, hour: hr, minute: mn, zone: z)
+        }
+        return nil
+    }
+
+    /// Checks whether a parsed zoned date/time agrees with `kickoff` within a bounded ±15 min
+    /// tolerance (accommodating tip-off / rain-delay shifts while still rejecting wrong days,
+    /// wrong timezones, and other-game slots).
+    private static func zonedDateMatches(year: Int?, month: Int, day: Int, hour: Int, minute: Int,
+                                         zone: TimeZone, kickoff: Date) -> Bool {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let expected = calendar.dateComponents([.year], from: kickoff)
+        let resolvedYear = year ?? expected.year ?? 2026
+        var comps = DateComponents()
+        comps.year = resolvedYear
+        comps.month = month
+        comps.day = day
+        comps.hour = hour
+        comps.minute = minute
+        comps.timeZone = zone
+        guard let parsed = calendar.date(from: comps) else { return false }
+        return abs(parsed.timeIntervalSince(kickoff)) <= 15 * 60
+    }
+
     /// A date without a kickoff is insufficient (for example a same-day doubleheader).
     /// Undated/timeless names can still be shown by Sports' manual discovery.
     static func namesKickoff(_ name: String, at kickoff: Date) -> Bool {
+        let upper = name.uppercased()
+        guard kickoffAnnotationCount(in: upper) == 1 else { return false }
         let formatter = ISO8601DateFormatter()
         let iso = name.matches(of: #/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})/#)
             .compactMap { formatter.date(from: String($0.output)) }
         if iso.count == 1, let timestamp = iso.first {
-            return abs(timestamp.timeIntervalSince(kickoff)) <= 5 * 60
+            return abs(timestamp.timeIntervalSince(kickoff)) <= 15 * 60
         }
         guard iso.isEmpty else { return false }
-        let matches = name.uppercased().matches(of:
-            #/\b(\d{1,2})\/(\d{1,2})\s+@?\s*(\d{1,2}):(\d{2})\s*(AM|PM)\s+(ET|CT|MT|PT|UTC)\b/#)
-        guard matches.count == 1, let groups = matches.first?.output,
+        let matches12 = upper.matches(of:
+            #/\b(\d{1,2})\/(\d{1,2})\s+@?\s*(\d{1,2}):(\d{2})\s*(AM|PM)\s+(ET|CT|MT|PT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|UTC|GMT|BST|CET|CEST)\b/#)
+        if matches12.count == 1, let groups = matches12.first?.output,
+           let month = Int(groups.1), let day = Int(groups.2), let hour = Int(groups.3),
+           (1...12).contains(hour), let minute = Int(groups.4), (0...59).contains(minute),
+           let zone = kickoffTimeZone(String(groups.6)) {
+            return zonedDateMatches(year: nil, month: month, day: day,
+                                    hour: hour % 12 + (groups.5 == "PM" ? 12 : 0),
+                                    minute: minute, zone: zone, kickoff: kickoff)
+        }
+        let matches24 = upper.matches(of:
+            #/\b(\d{1,2})\/(\d{1,2})\s+@?\s*([01]?\d|2[0-3]):([0-5]\d)\s+(ET|CT|MT|PT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|UTC|GMT|BST|CET|CEST)\b/#)
+        guard matches24.count == 1, let groups = matches24.first?.output,
               let month = Int(groups.1), let day = Int(groups.2), let hour = Int(groups.3),
-              (1...12).contains(hour), let minute = Int(groups.4), (0...59).contains(minute),
-              let zoneID = ["ET": "America/New_York", "CT": "America/Chicago", "MT": "America/Denver",
-                            "PT": "America/Los_Angeles", "UTC": "UTC"][String(groups.6)],
-              let zone = TimeZone(identifier: zoneID) else { return false }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = zone
-        let event = calendar.dateComponents([.month, .day, .hour, .minute], from: kickoff)
-        return event.month == month && event.day == day
-            && event.hour == hour % 12 + (groups.5 == "PM" ? 12 : 0) && event.minute == minute
+              let minute = Int(groups.4), let zone = kickoffTimeZone(String(groups.5)) else { return false }
+        return zonedDateMatches(year: nil, month: month, day: day, hour: hour, minute: minute, zone: zone, kickoff: kickoff)
     }
 
-    /// Dated event slots used by tennis providers (e.g. "11 Dec 10:10 AM ET").
+    /// Dated event slots used by tennis providers (e.g. "11 Dec 10:10 AM ET" or "11 Dec 15:10 UTC").
     /// Match the date in the advertised zone, not the device zone. Unzoned, repeated or
     /// malformed timestamps are never promoted to confirmed identity.
     static func tennisKickoff(_ name: String, at kickoff: Date) -> (agrees: Bool, prefix: String) {
         let text = name.uppercased()
-        let named = text.matches(of:
-            #/\b(\d{1,2})\s+(JAN(?:UARY)?|FEB(?:RUARY)?|MAR(?:CH)?|APR(?:IL)?|MAY|JUN(?:E)?|JUL(?:Y)?|AUG(?:UST)?|SEP(?:TEMBER)?|OCT(?:OBER)?|NOV(?:EMBER)?|DEC(?:EMBER)?)\.?(?:\s+(20\d{2}))?\s+@?\s*(\d{1,2}):(\d{2})\s*(AM|PM)\s+(ET|CT|MT|PT|UTC|GMT)\b/#)
-        if named.isEmpty {
-            guard namesKickoff(name, at: kickoff), let at = name.lastIndex(of: "@") else { return (false, "") }
-            return (true, String(name[..<at]))
-        }
-        guard named.count == 1, let match = named.first else { return (false, "") }
-        let g = match.output
+        guard kickoffAnnotationCount(in: text) == 1 else { return (false, "") }
         let months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
-        guard let day = Int(g.1), let month = months.firstIndex(of: String(g.2.prefix(3))),
-              let hour = Int(g.4), (1...12).contains(hour), let minute = Int(g.5), (0...59).contains(minute),
-              let zone = ["ET": "America/New_York", "CT": "America/Chicago", "MT": "America/Denver",
-                          "PT": "America/Los_Angeles", "UTC": "UTC", "GMT": "UTC"][String(g.7)]
-                .flatMap(TimeZone.init(identifier:)) else { return (false, "") }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = zone
-        let expected = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: kickoff)
-        let explicitYear = g.3.flatMap { Int($0) }
-        let prefix = String(text[..<match.range.lowerBound])
-        // A second dated/time annotation is contradictory, not evidence to cherry-pick.
-        guard text.matches(of: #/\b\d{1,2}:\d{2}\s*(?:AM|PM)\s+(?:ET|CT|MT|PT|UTC|GMT)\b/#).count == 1,
-              text.matches(of: #/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/#).isEmpty
-        else { return (false, "") }
-        return (expected.month == month + 1 && expected.day == day && expected.hour == hour % 12 + (g.6 == "PM" ? 12 : 0)
-                    && expected.minute == minute && (explicitYear == nil || explicitYear == expected.year), prefix)
+        let named12 = text.matches(of:
+            #/\b(\d{1,2})\s+(JAN(?:UARY)?|FEB(?:RUARY)?|MAR(?:CH)?|APR(?:IL)?|MAY|JUN(?:E)?|JUL(?:Y)?|AUG(?:UST)?|SEP(?:TEMBER)?|OCT(?:OBER)?|NOV(?:EMBER)?|DEC(?:EMBER)?)\.?(?:\s+(20\d{2}))?\s+@?\s*(\d{1,2}):(\d{2})\s*(AM|PM)\s+(ET|CT|MT|PT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|UTC|GMT|BST|CET|CEST)\b/#)
+        if named12.count == 1, let match = named12.first {
+            let g = match.output
+            guard let day = Int(g.1), let month = months.firstIndex(of: String(g.2.prefix(3))),
+                  let hour = Int(g.4), (1...12).contains(hour), let minute = Int(g.5), (0...59).contains(minute),
+                  let zone = kickoffTimeZone(String(g.7)) else { return (false, "") }
+            let prefix = String(text[..<match.range.lowerBound])
+            return (zonedDateMatches(year: g.3.flatMap { Int($0) }, month: month + 1, day: day,
+                                     hour: hour % 12 + (g.6 == "PM" ? 12 : 0),
+                                     minute: minute, zone: zone, kickoff: kickoff), prefix)
+        }
+        let named24 = text.matches(of:
+            #/\b(\d{1,2})\s+(JAN(?:UARY)?|FEB(?:RUARY)?|MAR(?:CH)?|APR(?:IL)?|MAY|JUN(?:E)?|JUL(?:Y)?|AUG(?:UST)?|SEP(?:TEMBER)?|OCT(?:OBER)?|NOV(?:EMBER)?|DEC(?:EMBER)?)\.?(?:\s+(20\d{2}))?\s+@?\s*([01]?\d|2[0-3]):([0-5]\d)\s+(ET|CT|MT|PT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|UTC|GMT|BST|CET|CEST)\b/#)
+        if named24.count == 1, let match = named24.first {
+            let g = match.output
+            guard let day = Int(g.1), let month = months.firstIndex(of: String(g.2.prefix(3))),
+                  let hour = Int(g.4), let minute = Int(g.5),
+                  let zone = kickoffTimeZone(String(g.6)) else { return (false, "") }
+            let prefix = String(text[..<match.range.lowerBound])
+            return (zonedDateMatches(year: g.3.flatMap { Int($0) }, month: month + 1, day: day,
+                                     hour: hour, minute: minute, zone: zone, kickoff: kickoff), prefix)
+        }
+        guard named12.isEmpty, named24.isEmpty,
+              namesKickoff(name, at: kickoff), let at = name.lastIndex(of: "@") else { return (false, "") }
+        return (true, String(name[..<at]))
     }
 }
 
@@ -667,6 +791,79 @@ final class TVSmartStreamHistory {
 
     private func key(_ id: String) -> String {
         Data(SHA256.hash(data: Data((salt + ":" + id).utf8))).base64EncodedString()
+    }
+}
+
+/// Explicit, reversible, device-local confirmation that a specific channel carries a live event.
+/// Scoped to provider, event and catalog revision, and expired with the event.
+/// Never populated by manual playback starts or passive stream quality measurements.
+/// Keys are salted SHA-256 digests; no channel names, URLs, or provider credentials are stored.
+final class TVLocalMatchConfirmationStore {
+    struct Entry: Codable, Equatable {
+        let catalogRevision: Int
+        let expiresAt: Date
+    }
+
+    private static let dataKey = "kyro.tv.localMatchConfirmation.v1"
+    private static let saltKey = "kyro.tv.localMatchConfirmation.salt.v1"
+    private static let maxEntries = 64
+    private static let maximumLifetime: TimeInterval = 6 * 3_600
+    private let defaults: UserDefaults
+    private let salt: String
+    private var entries: [String: Entry]
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+        salt = defaults.string(forKey: Self.saltKey) ?? UUID().uuidString
+        defaults.set(salt, forKey: Self.saltKey)
+        entries = defaults.data(forKey: Self.dataKey)
+            .flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:]
+    }
+
+    func confirm(channelID: String, providerID: UUID, eventID: String, catalogRevision: Int,
+                 eventStart: Date?, now: Date = .now) {
+        prune(now: now)
+        let eventEnd = (eventStart ?? now).addingTimeInterval(Self.maximumLifetime)
+        let expiresAt = min(now.addingTimeInterval(Self.maximumLifetime), max(now.addingTimeInterval(15 * 60), eventEnd))
+        entries[digest(channelID: channelID, providerID: providerID, eventID: eventID)] = Entry(
+            catalogRevision: catalogRevision, expiresAt: expiresAt)
+        if entries.count > Self.maxEntries {
+            let newest = entries.sorted { $0.value.expiresAt > $1.value.expiresAt }
+            entries = Dictionary(uniqueKeysWithValues: Array(newest.prefix(Self.maxEntries)))
+        }
+        persist()
+    }
+
+    func revoke(channelID: String, providerID: UUID, eventID: String) {
+        entries.removeValue(forKey: digest(channelID: channelID, providerID: providerID, eventID: eventID))
+        persist()
+    }
+
+    func isConfirmed(channelID: String, providerID: UUID, eventID: String, catalogRevision: Int,
+                     now: Date = .now) -> Bool {
+        let key = digest(channelID: channelID, providerID: providerID, eventID: eventID)
+        guard let entry = entries[key] else { return false }
+        guard entry.catalogRevision == catalogRevision, now < entry.expiresAt else {
+            entries.removeValue(forKey: key)
+            persist()
+            return false
+        }
+        return true
+    }
+
+    private func prune(now: Date) {
+        entries = entries.filter { now < $0.value.expiresAt }
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(entries) {
+            defaults.set(data, forKey: Self.dataKey)
+        }
+    }
+
+    private func digest(channelID: String, providerID: UUID, eventID: String) -> String {
+        let payload = "\(salt)|\(providerID.uuidString)|\(eventID)|\(channelID)"
+        return Data(SHA256.hash(data: Data(payload.utf8))).base64EncodedString()
     }
 }
 #endif

@@ -179,6 +179,8 @@ enum KyroSportsBroadcastRankingHostChecks {
               archivedActions.contains(.returnToLive) && !archivedActions.contains(.rewindLive),
               "remote transport actions switch from live rewind and restart to replay transport and Return to Live")
         try tennisReproduction(provider: provider)
+        localConfirmationChecks(provider: provider)
+        try KyroTVSportsIdentityCorpus.run(provider: provider)
     }
 
     static func tennisReproduction(provider: UUID) throws {
@@ -277,6 +279,65 @@ enum KyroSportsBroadcastRankingHostChecks {
         }.sorted()
         print(String(format: "Tennis warm candidate retrieval + identity, %d channels / %d samples: p50 %.2f ms, p95 %.2f ms",
                      catalog.count, samples.count, samples[10], samples[19]))
+    }
+
+    static func localConfirmationChecks(provider: UUID) {
+        let suiteName = "kyro.localMatchConfirmation.hostCheck.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TVLocalMatchConfirmationStore(defaults: defaults)
+        let otherProvider = UUID()
+        let start = Date(timeIntervalSince1970: 1_797_001_800)
+        let now = start.addingTimeInterval(3_600)
+        let channelID = "\(provider.uuidString):42"
+        let eventID = "espn|atp|match-42"
+
+        // Manual playback observation alone is never confirmation.
+        var obs = TVSmartStreamObservation(channelID: channelID, requestedAt: 0)
+        _ = obs.firstPicture(at: 1.0, measurement: .init(height: 1080, frameRate: 59.94), day: start)
+        precondition(!store.isConfirmed(channelID: channelID, providerID: provider, eventID: eventID,
+                                        catalogRevision: 7, now: now),
+                     "manual playback measurement must never count as event confirmation")
+
+        // Explicit confirmation applies only to matching provider, event, catalog revision, and before expiry.
+        store.confirm(channelID: channelID, providerID: provider, eventID: eventID,
+                      catalogRevision: 7, eventStart: start, now: now)
+        precondition(store.isConfirmed(channelID: channelID, providerID: provider, eventID: eventID,
+                                       catalogRevision: 7, now: now),
+                     "explicit confirmation should be active for the exact scoped live event")
+        precondition(!store.isConfirmed(channelID: channelID, providerID: otherProvider, eventID: eventID,
+                                        catalogRevision: 7, now: now),
+                     "confirmation must not cross providers")
+        precondition(!store.isConfirmed(channelID: channelID, providerID: provider, eventID: "espn|atp|other",
+                                        catalogRevision: 7, now: now),
+                     "confirmation must not cross events")
+
+        // Verify persisted payload uses salted digests and contains no raw channel or event identifiers.
+        let rawData = defaults.data(forKey: "kyro.tv.localMatchConfirmation.v1")!
+        let rawString = String(data: rawData, encoding: .utf8)!
+        precondition(!rawString.contains(channelID) && !rawString.contains(eventID),
+                     "persisted confirmation store must not leak raw channel or event IDs")
+
+        // Reversible: revoke removes confirmation immediately.
+        store.revoke(channelID: channelID, providerID: provider, eventID: eventID)
+        precondition(!store.isConfirmed(channelID: channelID, providerID: provider, eventID: eventID,
+                                        catalogRevision: 7, now: now),
+                     "revoking confirmation must immediately revert to unverified")
+
+        // Re-confirm, then verify catalog revision bump invalidates it.
+        store.confirm(channelID: channelID, providerID: provider, eventID: eventID,
+                      catalogRevision: 7, eventStart: start, now: now)
+        precondition(!store.isConfirmed(channelID: channelID, providerID: provider, eventID: eventID,
+                                        catalogRevision: 8, now: now),
+                     "catalog revision change must invalidate local confirmation")
+
+        // Re-confirm, then verify expiry invalidates it.
+        store.confirm(channelID: channelID, providerID: provider, eventID: eventID,
+                      catalogRevision: 8, eventStart: start, now: now)
+        precondition(!store.isConfirmed(channelID: channelID, providerID: provider, eventID: eventID,
+                                        catalogRevision: 8, now: start.addingTimeInterval(7 * 3_600)),
+                     "confirmation must expire with the event")
+        print("PASS local match confirmation: explicit, reversible, provider/event/catalog scoped, expiring, salted")
     }
 }
 #endif

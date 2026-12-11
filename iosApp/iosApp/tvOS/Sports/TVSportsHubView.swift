@@ -31,6 +31,7 @@ struct TVSportsHubView: View {
     /// Live hero events with a channel in the viewer's provider.
     @State private var watchable = Set<KyroGameID>()
     @State private var news = TVSportsNewsStore.shared
+    @State private var extendedEvents: [(route: TVSportsExtendedScheduleRoute, event: TVSportsExtendedEvent)] = []
     @State private var favorites = Set(UserDefaults.standard.stringArray(forKey: TVSportsFavorites.storageKey) ?? [])
     @FocusState private var focus: Focus?
 
@@ -110,6 +111,16 @@ struct TVSportsHubView: View {
         .task(id: NewsKey(category: store.selectedCategory, isPlaying: playerIsPresented)) {
             if !playerIsPresented { await news.load(newsLeagues) }
         }
+        .task {
+            let client = TVSportsExtendedScheduleClient()
+            var loaded: [(TVSportsExtendedScheduleRoute, TVSportsExtendedEvent)] = []
+            for route in TVSportsExtendedScheduleRoute.allCases {
+                if let events = try? await client.fetchEvents(for: route) {
+                    loaded.append(contentsOf: events.prefix(4).map { (route, $0) })
+                }
+            }
+            if !Task.isCancelled { extendedEvents = loaded }
+        }
         .task(id: focusRequest) { claimEntryFocus() }
         .onAppear { service.prewarmSportsMatching() }
         .onDisappear {
@@ -179,6 +190,32 @@ struct TVSportsHubView: View {
                         }
                     }
                     if !page.results.isEmpty { section("Recent Results", shelf: .results, games: page.results) }
+                    if !extendedEvents.isEmpty {
+                        VStack(alignment: .leading, spacing: 18) {
+                            heading("More Sports · NCAAB · UFC · F1 · NASCAR")
+                            LazyVGrid(columns: columns, alignment: .leading, spacing: TVSportsLayout.columnSpacing) {
+                                ForEach(Array(extendedEvents.enumerated()), id: \.offset) { _, item in
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text(item.route.discipline.rawValue.uppercased())
+                                            .font(.system(size: 19, weight: .bold))
+                                            .foregroundStyle(KyroTheme.accent)
+                                        Text(item.event.title)
+                                            .font(.system(size: 24, weight: .semibold))
+                                            .foregroundStyle(Color.siloOnSurface)
+                                            .lineLimit(2)
+                                        if let net = item.event.broadcast, !net.isEmpty {
+                                            Text(net).font(.system(size: 20)).foregroundStyle(Color.siloSecondaryText)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(20)
+                                    .background(Color.siloSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                    .tvReadableRowFocus()
+                                }
+                            }
+                            .focusSection()
+                        }
+                    }
                     if !news.headlines.isEmpty {
                         VStack(alignment: .leading, spacing: 18) {
                             heading("Sports News")

@@ -98,6 +98,10 @@ final class LiveTVService {
     private let defaults: UserDefaults
     #if os(tvOS)
     @ObservationIgnored private lazy var smartStreamHistory = TVSmartStreamHistory(defaults: defaults)
+    @ObservationIgnored private lazy var localMatchConfirmations = TVLocalMatchConfirmationStore(defaults: defaults)
+    @ObservationIgnored private lazy var providerPatternStore = TVProviderPatternStore(defaults: defaults)
+    @ObservationIgnored private lazy var missTelemetryStore = TVSanitizedMissTelemetryStore(defaults: defaults)
+    @ObservationIgnored private var proactiveAssociationCache = TVSportsProactiveAssociationCache()
     /// Experimental 8: bumped on every stored play observation, so open stream cards (Alternate
     /// Feeds, Sports streams) re-read their summaries when a real measurement arrives.
     private(set) var smartStreamRevision = 0
@@ -1099,7 +1103,9 @@ final class LiveTVService {
         var tennisVerdicts: [String: Int] = [:]
         let strict = matches.filter { match in
             if (game.league == .atp || game.league == .wta), match.source == .channelName {
-                let verdict = KyroSportsStreamMatcher.tennisTVIdentity(match.channel, game: game, now: now)
+                let verdict = game.isSingles
+                    ? KyroSportsStreamMatcher.tennisTVIdentity(match.channel, game: game, now: now)
+                    : KyroSportsStreamMatcher.tennisDoublesTVIdentity(match.channel, game: game, now: now)
                 tennisVerdicts[verdict.rawValue, default: 0] += 1
                 return verdict == .confirmed
             }
@@ -1112,28 +1118,102 @@ final class LiveTVService {
             let detail = tennisVerdicts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
             KyroLifecycleJournal.record("sports", "tv_tennis_slot_identity", detail)
         }
-        guard strict.contains(where: { $0.source == .guide }) else { return strict }
-        var listing: (guide: EPGIndex, index: KyroSportsChannelIndex, keys: [String: [Int32]])?
-        if let guide = guideIndexes[providerID], let index = await sportsChannelIndex(for: providerID),
-           let keys = await sportsGuideKeys(index: index, guide: guide, providerID: providerID) {
-            listing = (guide, index, keys)
+        var eligible: [KyroSportsStreamMatch]
+        if strict.contains(where: { $0.source == .guide }) {
+            var listing: (guide: EPGIndex, index: KyroSportsChannelIndex, keys: [String: [Int32]])?
+            if let guide = guideIndexes[providerID], let index = await sportsChannelIndex(for: providerID),
+               let keys = await sportsGuideKeys(index: index, guide: guide, providerID: providerID) {
+                listing = (guide, index, keys)
+            }
+            guard !Task.isCancelled, selectedProviderID == providerID, channelCatalogRevision == revision,
+                  guideGenerations.generation(for: providerID) == generation else { return [] }
+            let result = TVSmartStreamSelection.eligibleMatches(
+                strict, isGuide: { $0.source == .guide }, channelName: { $0.channel.name },
+                stationsOnListing: { match in
+                    guard let listing,
+                          let key = listing.guide.channelKey(guideID: match.channel.guideID, name: match.channel.name)
+                    else { return nil }
+                    return (listing.keys[key] ?? []).compactMap {
+                        listing.index.channels.indices.contains(Int($0)) ? listing.index.channels[Int($0)].name : nil
+                    }
+                })
+            if result.sharedRejected > 0 {
+                KyroLifecycleJournal.record("sports", "tv_shared_listing_rejected", "count=\(result.sharedRejected)")
+            }
+            eligible = result.eligible
+        } else {
+            eligible = strict
         }
-        guard !Task.isCancelled, selectedProviderID == providerID, channelCatalogRevision == revision,
-              guideGenerations.generation(for: providerID) == generation else { return [] }
-        let result = TVSmartStreamSelection.eligibleMatches(
-            strict, isGuide: { $0.source == .guide }, channelName: { $0.channel.name },
-            stationsOnListing: { match in
-                guard let listing,
-                      let key = listing.guide.channelKey(guideID: match.channel.guideID, name: match.channel.name)
-                else { return nil }
-                return (listing.keys[key] ?? []).compactMap {
-                    listing.index.channels.indices.contains(Int($0)) ? listing.index.channels[Int($0)].name : nil
+        if KyroSportsPlaybackEligibility.isInProgress(game) {
+            let eventID = Self.localConfirmationEventID(for: game)
+            var seen = Set(eligible.map(\.channel.id))
+            for candidate in matches where !seen.contains(candidate.channel.id) {
+                if TVSportsIntelligenceEngine.hasMultiEvidenceCorroboration(candidate, game: game, now: now) {
+                    let reasons = ["Corroborated by event broadcaster and schedule"] + candidate.reasons
+                    let promoted = KyroSportsStreamMatch(
+                        id: candidate.id, channel: candidate.channel, program: candidate.program,
+                        confidence: .high, score: max(candidate.score, 82), reasons: reasons,
+                        isStale: candidate.isStale, source: candidate.source,
+                        isAutoPlayEligible: true, isLocallyConfirmed: candidate.isLocallyConfirmed,
+                        broadcast: candidate.broadcast)
+                    eligible.append(promoted)
+                    seen.insert(candidate.channel.id)
                 }
-            })
-        if result.sharedRejected > 0 {
-            KyroLifecycleJournal.record("sports", "tv_shared_listing_rejected", "count=\(result.sharedRejected)")
+            }
+            let pool = matches + discovery.possibleBroadcasters + discovery.likelyManualLeads
+            for candidate in pool where !seen.contains(candidate.channel.id) {
+                if localMatchConfirmations.isConfirmed(channelID: candidate.channel.id, providerID: providerID,
+                                                       eventID: eventID, catalogRevision: revision, now: now) {
+                    let reasons = candidate.reasons.contains("Confirmed by you for this event")
+                        ? candidate.reasons : ["Confirmed by you for this event"] + candidate.reasons
+                    let promoted = KyroSportsStreamMatch(
+                        id: candidate.id, channel: candidate.channel, program: candidate.program,
+                        confidence: candidate.confidence, score: candidate.score, reasons: reasons,
+                        isStale: candidate.isStale, source: candidate.source,
+                        isAutoPlayEligible: true, isLocallyConfirmed: true, broadcast: candidate.broadcast)
+                    eligible.append(promoted)
+                    seen.insert(candidate.channel.id)
+                }
+            }
         }
-        return result.eligible
+        return eligible
+    }
+
+    static func localConfirmationEventID(for game: KyroSportsGame) -> String {
+        "\(game.id.provider)|\(game.league.rawValue)|\(game.id.rawID)"
+    }
+
+    func confirmTVSportsMatch(_ channelID: String, for game: KyroSportsGame,
+                              evidence: TVSportsCandidateEvidence? = nil, now: Date = .now) {
+        guard let providerID = selectedProviderID, KyroSportsPlaybackEligibility.isInProgress(game) else { return }
+        localMatchConfirmations.confirm(channelID: channelID, providerID: providerID,
+                                        eventID: Self.localConfirmationEventID(for: game),
+                                        catalogRevision: channelCatalogRevision, eventStart: game.startTime, now: now)
+        if let channel = channels.first(where: { $0.id == channelID }) {
+            providerPatternStore.recordConfirmation(channel: channel, providerID: providerID, league: game.league)
+        }
+        if let evidence, !evidence.isVerified {
+            missTelemetryStore.recordExplicitConfirmation(league: game.league, evidence: evidence, now: now)
+        }
+        smartStreamRevision += 1
+    }
+
+    func tvMissTelemetrySummary(now: Date = .now) -> [String: Int] {
+        missTelemetryStore.summaryByReason(now: now)
+    }
+
+    func clearTVMissTelemetry() {
+        missTelemetryStore.clearAll()
+    }
+
+    func revokeTVSportsMatchConfirmation(_ channelID: String, for game: KyroSportsGame) {
+        guard let providerID = selectedProviderID else { return }
+        localMatchConfirmations.revoke(channelID: channelID, providerID: providerID,
+                                       eventID: Self.localConfirmationEventID(for: game))
+        if let channel = channels.first(where: { $0.id == channelID }) {
+            providerPatternStore.revokeConfirmation(channel: channel, providerID: providerID, league: game.league)
+        }
+        smartStreamRevision += 1
     }
 
     /// The Watch Live queue: playable confirmed matches ranked by the shared engine with this Apple
@@ -1155,11 +1235,23 @@ final class LiveTVService {
 
     func tvSportsDiscovery(for game: KyroSportsGame, now: Date = .now) async -> KyroSportsStreamMatchResult {
         let providerID = selectedProviderID
-        var result = await sportsStreamMatches(for: game, now: now)
         func empty() -> KyroSportsStreamMatchResult {
             KyroSportsStreamMatcher.emptyResult(for: .init(game: game, now: now), guide: nil, cancelled: true)
         }
-        guard let providerID, providerID == selectedProviderID, !Task.isCancelled, !result.indexWasCancelled else {
+        guard let providerID else { return empty() }
+        let revision = KyroSportsLiveNowRevision(
+            providerID: providerID, catalogRevision: channelCatalogRevision,
+            guideGeneration: guideGenerations.generation(for: providerID))
+        let cacheKey = TVSportsProactiveAssociationCache.Key(
+            eventID: Self.localConfirmationEventID(for: game),
+            revisionKey: "\(revision.providerID.uuidString)|\(revision.catalogRevision)|\(revision.guideGeneration)",
+            signature: KyroSportsPlaybackEligibility.signature(of: game),
+            confirmationRevision: smartStreamRevision)
+        if let cached = proactiveAssociationCache.lookup(cacheKey, now: now) {
+            return cached
+        }
+        var result = await sportsStreamMatches(for: game, now: now)
+        guard providerID == selectedProviderID, !Task.isCancelled, !result.indexWasCancelled else {
             return empty()
         }
         let confirmed = await tvConfirmedSportsMatches(result, game: game, providerID: providerID, now: now)
@@ -1169,7 +1261,20 @@ final class LiveTVService {
             return empty()
         }
         let limit = TVAlternateFeedLimit.limit(expanded: defaults.bool(forKey: TVAlternateFeedLimit.storageKey))
-        result.verifiedTVFeeds = tvRankSportsFeeds(confirmed, game: game, providerID: providerID, now: now, limit: limit + 1)
+        let rankedVerified = tvRankSportsFeeds(confirmed, game: game, providerID: providerID, now: now, limit: limit + 1)
+        result.verifiedTVFeeds = rankedVerified
+        let index = await sportsChannelIndex(for: providerID)
+        guard !Task.isCancelled, selectedProviderID == providerID,
+              result.tvEvidenceRevision == .init(providerID: providerID, catalogRevision: channelCatalogRevision,
+                                                 guideGeneration: guideGenerations.generation(for: providerID)) else {
+            return empty()
+        }
+        let intelligence = TVSportsIntelligenceEngine.evaluate(
+            discovery: result, strictVerified: rankedVerified, game: game, index: index,
+            providerID: providerID, patternStore: providerPatternStore, now: now, manualLimit: 8)
+        result.tvIntelligence = intelligence
+        result.likelyManualLeads = intelligence.rankedManualCandidates.filter { $0.id.hasPrefix("fuzzy|") }
+        proactiveAssociationCache.store(result, for: cacheKey, origin: .onDemand, now: now)
         return result
     }
 
@@ -1183,6 +1288,66 @@ final class LiveTVService {
             summaries[feed.id] = TVSmartStreamSelection.summary(for: feed, samples: history[feed.id] ?? [], now: now)
         }
         return summaries
+    }
+
+    struct TVPlayerRankedFeed: Identifiable, Equatable {
+        let channel: LiveTVChannel
+        let isVerified: Bool
+        let evidenceLabel: String
+        let tags: [String]
+        var id: String { channel.id }
+    }
+
+    /// In-player instant feed switcher backed by `proactiveAssociationCache` for Sports playback.
+    /// Returns verified feeds first, followed by ranked manual candidates with explicit uncertain
+    /// labeling and evidenced-only quality/language/home-away tags. Preserves non-Sports behavior.
+    func tvRankedPlayerFeeds(for current: LiveTVChannel, among visible: [LiveTVChannel],
+                             limit: Int, now: Date = .now) async -> [TVPlayerRankedFeed] {
+        guard let providerID = UUID(uuidString: String(current.id.prefix(36))), selectedProviderID == providerID,
+              playerSession.activeChannelID == current.id, playerSession.activeArchive == nil else { return [] }
+        let visibleIDs = Set(visible.map(\.id))
+        func measuredHeight(_ summary: TVSmartStreamSelection.Summary?) -> Int? {
+            if case .measured(let h) = summary?.quality { return h }
+            return nil
+        }
+        if let context = sportsPlayback.context, KyroSportsPlaybackEligibility.isInProgress(context.game) {
+            let result = await tvSportsDiscovery(for: context.game, now: now)
+            guard !Task.isCancelled, selectedProviderID == providerID,
+                  playerSession.activeChannelID == current.id, playerSession.activeArchive == nil else { return [] }
+            let intelligence = result.tvIntelligence
+            let verified = result.verifiedTVFeeds
+                .filter { $0.channel.id != current.id && visibleIDs.contains($0.channel.id) }
+            let manual = (intelligence?.rankedManualCandidates ?? [])
+                .filter { $0.channel.id != current.id && visibleIDs.contains($0.channel.id) }
+            let summaries = tvStreamSummaries(for: (verified + manual).map(\.channel), now: now)
+            var seen = Set<String>([current.id])
+            var out: [TVPlayerRankedFeed] = []
+            for item in verified where seen.insert(item.channel.id).inserted {
+                guard let resolved = sportsResolve(item.channel) else { continue }
+                let s = summaries[resolved.id]
+                let tags = TVSportsEntityRegistry.evidencedFeedTags(
+                    channel: resolved, measuredHeight: measuredHeight(s), measuredFPS: s?.frameRate)
+                let label = intelligence?.evidenceByChannelID[resolved.id]?.label ?? "Verified feed"
+                out.append(TVPlayerRankedFeed(channel: resolved, isVerified: true, evidenceLabel: label, tags: tags))
+            }
+            for item in manual where seen.insert(item.channel.id).inserted {
+                guard let resolved = sportsResolve(item.channel) else { continue }
+                let s = summaries[resolved.id]
+                let tags = TVSportsEntityRegistry.evidencedFeedTags(
+                    channel: resolved, measuredHeight: measuredHeight(s), measuredFPS: s?.frameRate)
+                let label = intelligence?.evidenceByChannelID[resolved.id]?.label ?? "Uncertain · manual only"
+                out.append(TVPlayerRankedFeed(channel: resolved, isVerified: false, evidenceLabel: label, tags: tags))
+            }
+            return Array(out.prefix(limit))
+        }
+        let standard = await tvAlternateFeeds(for: current, among: visible, limit: limit, now: now)
+        let summaries = tvStreamSummaries(for: standard, now: now)
+        return standard.map { ch in
+            let s = summaries[ch.id]
+            let tags = TVSportsEntityRegistry.evidencedFeedTags(
+                channel: ch, measuredHeight: measuredHeight(s), measuredFPS: s?.frameRate)
+            return TVPlayerRankedFeed(channel: ch, isVerified: true, evidenceLabel: "Confirmed feed", tags: tags)
+        }
     }
 
     /// Same-event matches from the current Sports context, or exact currently airing guide
@@ -2158,6 +2323,24 @@ extension LiveTVService: KyroSportsLiveNowSource {
         guard !Task.isCancelled, !result.indexWasCancelled, liveNowAvailability == .ready(revision) else { return nil }
         #if os(tvOS)
         result.tvEvidenceRevision = revision
+        let confirmed = await tvConfirmedSportsMatches(result, game: game, providerID: revision.providerID, now: now)
+        guard !Task.isCancelled, liveNowAvailability == .ready(revision) else { return nil }
+        let limit = TVAlternateFeedLimit.limit(expanded: defaults.bool(forKey: TVAlternateFeedLimit.storageKey))
+        let rankedVerified = tvRankSportsFeeds(confirmed, game: game, providerID: revision.providerID, now: now, limit: limit + 1)
+        result.verifiedTVFeeds = rankedVerified
+        let intelligence = TVSportsIntelligenceEngine.evaluate(
+            discovery: result, strictVerified: rankedVerified, game: game, index: index,
+            providerID: revision.providerID, patternStore: providerPatternStore, now: now, manualLimit: 8)
+        result.tvIntelligence = intelligence
+        result.likelyManualLeads = intelligence.rankedManualCandidates.filter { $0.id.hasPrefix("fuzzy|") }
+        let revKey = "\(revision.providerID.uuidString)|\(revision.catalogRevision)|\(revision.guideGeneration)"
+        proactiveAssociationCache.invalidate(keepingRevisionKey: revKey)
+        let cacheKey = TVSportsProactiveAssociationCache.Key(
+            eventID: Self.localConfirmationEventID(for: game),
+            revisionKey: revKey,
+            signature: KyroSportsPlaybackEligibility.signature(of: game),
+            confirmationRevision: smartStreamRevision)
+        proactiveAssociationCache.store(result, for: cacheKey, origin: .proactive, now: now)
         #endif
         return result
     }

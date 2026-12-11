@@ -380,52 +380,115 @@ struct TVSportsEventDetailView: View {
     @ViewBuilder
     private var streams: some View {
         if !KyroSportsPlaybackEligibility.isInProgress(game) {
-            row("Streams", "Matching streams are offered once the event is live.")
+            row("Unavailable", "Matching streams are offered once the event is live.")
             if let broadcast = game.broadcast, !broadcast.isEmpty { row("Broadcast", broadcast) }
+        } else if service.providers.isEmpty {
+            row("Unavailable", "Add a Live TV provider to find streams.")
         } else if isSearchingStreams {
             HStack(spacing: 14) { ProgressView(); Text("Searching your Live TV channels…") }
                 .font(.system(size: 25)).foregroundStyle(Color.siloSecondaryText)
-        } else if let result = streamResult, !result.matches.isEmpty || !result.possibleBroadcasters.isEmpty {
+        } else if let result = streamResult {
+            let intelligence = result.tvIntelligence
+            let availability = intelligence?.availability
+                ?? (!result.verifiedTVFeeds.isEmpty ? .verified
+                    : (!result.matches.isEmpty || !result.possibleBroadcasters.isEmpty || !result.likelyManualLeads.isEmpty
+                       ? .uncertain : .noCandidate))
             let confirmed = result.verifiedTVFeeds
-            let seen = Set(confirmed.map(\.channel.streamURL))
-            let leads = Array((result.matches + result.possibleBroadcasters)
-                .filter { !seen.contains($0.channel.streamURL) }.prefix(5))
-            let listed = confirmed + leads
-            // Experimental 8: the same measurements and confidence states as Alternate Feeds.
-            // Reading the revision re-evaluates this list when a play is measured.
+            let rankedManual = intelligence?.rankedManualCandidates ?? {
+                let seen = Set(confirmed.map(\.channel.streamURL))
+                var seenManual = seen
+                return Array((result.matches + result.possibleBroadcasters + result.likelyManualLeads)
+                    .filter { seenManual.insert($0.channel.streamURL).inserted }.prefix(8))
+            }()
+            let listed = confirmed + rankedManual
             let _ = service.smartStreamRevision
             let summaries = AppEdition.current == .marqueeTV
                 ? service.tvStreamSummaries(for: listed.map(\.channel)) : [:]
-            if confirmed.isEmpty { row("Verified feeds", "No feed has strong enough evidence for automatic playback.") }
-            ForEach(listed, id: \.channel.id) { match in
-                Button {
-                    service.playSportsStream(match, for: game, result: result)
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(match.channel.name).font(.system(size: 26, weight: .semibold))
-                            Text(match.broadcast.map { "Same event · " + $0.kind.label } ?? "Unverified lead")
-                                .font(.system(size: 23)).foregroundStyle(Color.siloSecondaryText)
-                            if let reason = match.reasons.first {
-                                Text(reason).font(.system(size: 21)).foregroundStyle(Color.siloSecondaryText).lineLimit(1)
-                            }
-                            if let summary = summaries[match.channel.id] {
-                                Text(TVSmartStreamSelection.cardLine(summary))
-                                    .font(.system(size: 21, weight: .medium)).foregroundStyle(Color.siloSecondaryText)
-                                    .lineLimit(1)
-                            }
-                        }
-                        Spacer()
-                        Image(systemName: "play.fill")
-                    }
-                    .padding(20)
-                    .background(Color.siloSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            switch availability {
+            case .unavailable(let reason):
+                row("Unavailable", reason)
+            case .noCandidate:
+                row("No candidate", "No channel in your Live TV provider matched this event.")
+                if let broadcast = game.broadcast, !broadcast.isEmpty { row("Broadcast", broadcast) }
+            case .uncertain:
+                row("Uncertain", "No feed is verified for automatic playback. Select a ranked candidate below.")
+            case .verified:
+                EmptyView()
+            }
+            if !confirmed.isEmpty {
+                heading("Verified Feeds")
+                ForEach(confirmed, id: \.channel.id) { match in
+                    streamCardRow(match: match, result: result, isVerified: true,
+                                  evidence: intelligence?.evidenceByChannelID[match.channel.id],
+                                  summary: summaries[match.channel.id])
                 }
-                .buttonStyle(TVKyroCardFocusStyle(cornerRadius: 16))
+            }
+            if !rankedManual.isEmpty {
+                heading(confirmed.isEmpty ? "Ranked Candidates" : "Other Ranked Candidates (Manual)")
+                ForEach(rankedManual, id: \.channel.id) { match in
+                    streamCardRow(match: match, result: result, isVerified: false,
+                                  evidence: intelligence?.evidenceByChannelID[match.channel.id],
+                                  summary: summaries[match.channel.id])
+                }
             }
         } else {
-            row("Streams", "No channel in your Live TV provider matches this event.")
-            if service.providers.isEmpty { row("Setup", "Add a provider in Live TV to find streams.") }
+            row("No candidate", "No channel in your Live TV provider matched this event.")
+        }
+    }
+
+    @ViewBuilder
+    private func streamCardRow(
+        match: KyroSportsStreamMatch,
+        result: KyroSportsStreamMatchResult,
+        isVerified: Bool,
+        evidence: TVSportsCandidateEvidence?,
+        summary: TVSmartStreamSelection.Summary?
+    ) -> some View {
+        let subtitle = match.isLocallyConfirmed
+            ? "Confirmed by you"
+            : (evidence?.label
+               ?? (match.id.hasPrefix("fuzzy|")
+                   ? "Likely match · manual only"
+                   : (match.broadcast.map { "Same event · " + $0.kind.label } ?? "Unverified lead")))
+        HStack(spacing: 16) {
+            Button {
+                service.playSportsStream(match, for: game, result: result)
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(match.channel.name).font(.system(size: 26, weight: .semibold))
+                        Text(subtitle)
+                            .font(.system(size: 23)).foregroundStyle(Color.siloSecondaryText)
+                        if let reason = match.reasons.first {
+                            Text(reason).font(.system(size: 21)).foregroundStyle(Color.siloSecondaryText).lineLimit(1)
+                        }
+                        if let summary {
+                            Text(TVSmartStreamSelection.cardLine(summary))
+                                .font(.system(size: 21, weight: .medium)).foregroundStyle(Color.siloSecondaryText)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                    Image(systemName: "play.fill")
+                }
+                .padding(20)
+                .background(Color.siloSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            .buttonStyle(TVKyroCardFocusStyle(cornerRadius: 16))
+
+            if match.isLocallyConfirmed {
+                Button("Remove Confirmation") {
+                    service.revokeTVSportsMatchConfirmation(match.channel.id, for: game)
+                    Task { await findStreams() }
+                }
+                .buttonStyle(TVKyroActionStyle())
+            } else if !isVerified {
+                Button("Confirm Match") {
+                    service.confirmTVSportsMatch(match.channel.id, for: game, evidence: evidence)
+                    Task { await findStreams() }
+                }
+                .buttonStyle(TVKyroActionStyle())
+            }
         }
     }
 

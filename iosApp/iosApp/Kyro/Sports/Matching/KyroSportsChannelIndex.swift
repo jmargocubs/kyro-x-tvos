@@ -13,6 +13,11 @@ struct KyroSportsChannelIndex: Sendable {
     /// Whole-word tokens of each channel's name and category, to channel offsets (ascending).
     private let postings: [String: [Int32]]
     private let offsetsByID: [String: Int32]
+    #if os(tvOS) || KYRO_SPORTS_RANKING_HOST_TESTS
+    /// Length-bucketed alphabetic vocabulary (length >= 4, at least one letter) for fast
+    /// bounded single-edit fuzzy retrieval on 20k–40k channel catalogs.
+    private let fuzzyTokensByLength: [Int: [String]]
+    #endif
     /// Seconds spent building, for diagnostics and benchmarks.
     let buildDuration: TimeInterval
 
@@ -33,9 +38,20 @@ struct KyroSportsChannelIndex: Sendable {
                 postings[token, default: []].append(Int32(offset))
             }
         }
+        #if os(tvOS) || KYRO_SPORTS_RANKING_HOST_TESTS
+        var fuzzyTokensByLength: [Int: [String]] = [:]
+        for token in postings.keys where token.count >= 4 && token.contains(where: \.isLetter) {
+            fuzzyTokensByLength[token.count, default: []].append(token)
+        }
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000_000
+        return KyroSportsChannelIndex(providerID: providerID, catalogRevision: catalogRevision, channels: channels,
+                                      postings: postings, offsetsByID: offsetsByID,
+                                      fuzzyTokensByLength: fuzzyTokensByLength, buildDuration: elapsed)
+        #else
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000_000
         return KyroSportsChannelIndex(providerID: providerID, catalogRevision: catalogRevision, channels: channels,
                                       postings: postings, offsetsByID: offsetsByID, buildDuration: elapsed)
+        #endif
     }
 
     func channel(id: String) -> LiveTVChannel? {
@@ -51,6 +67,32 @@ struct KyroSportsChannelIndex: Sendable {
         }
         return result.map(Int.init).sorted()
     }
+
+    #if os(tvOS) || KYRO_SPORTS_RANKING_HOST_TESTS
+    /// Advisory-only single-edit token lookup over length-bucketed alphabetic vocabulary keys.
+    /// Avoids scanning pure-numeric channel numbers or unrelated token lengths on 20k–40k catalogs.
+    func fuzzyOffsets(nearStrongAnchors anchors: [String], oneEdit: (String, String) -> Bool) -> [Int] {
+        let targets = anchors.filter { $0.count >= 5 }
+        guard !targets.isEmpty else { return [] }
+        var lengths = Set<Int>()
+        for target in targets {
+            lengths.insert(target.count - 1)
+            lengths.insert(target.count)
+            lengths.insert(target.count + 1)
+        }
+        var result = Set<Int32>()
+        for length in lengths {
+            guard let bucket = fuzzyTokensByLength[length] else { continue }
+            for token in bucket {
+                if targets.contains(where: { abs($0.count - length) <= 1 && ($0 == token || oneEdit($0, token)) }),
+                   let list = postings[token] {
+                    result.formUnion(list)
+                }
+            }
+        }
+        return result.map(Int.init).sorted()
+    }
+    #endif
 
     /// Playlist channels for each guide channel key of `guide`. Channels that share a guide ID
     /// (HD/SD/backup variants) all appear under one key. Build it once per guide generation.
