@@ -8,18 +8,17 @@ permissions:
   contents: read
 jobs:
   tvos:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Select Xcode and install project generator
+      - name: Verify Xcode and install project generator
         run: |
-          xcode=$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)
-          test -d "$xcode/Contents/Developer"
-          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
-          brew install xcodegen
+          xcodebuild -version
+          xcrun --sdk appletvos --show-sdk-version
+          command -v xcodegen || brew install xcodegen
       - name: Build unsigned app against a changed dependency
         run: bash scripts/check-tvos-relink.sh
   source:
